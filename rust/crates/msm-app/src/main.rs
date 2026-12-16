@@ -1048,39 +1048,184 @@ fn is_protected(item: &StartupItem) -> bool {
     PROTECTED_NEEDLES.iter().any(|n| hay.contains(n))
 }
 
-/// `starts` - every startup registration on every surface, deduped, human-readable.
+/// `starts` - every startup registration, related routes merged into ONE app
+/// entry, sorted by resource use descending (measured RAM first).
 fn starts(args: &[String]) -> i32 {
     let items = msm_core::scan::scan_all();
-    if args.iter().any(|a| a == "--json") {
-        println!("{}", msm_core::json::to_json(&items));
-        return 0;
-    }
+    // 1) Canonical dedupe: same registration via 32/64-bit registry views = one route.
     let mut seen = std::collections::HashSet::new();
-    let mut rows: Vec<&StartupItem> = Vec::new();
+    let mut routes: Vec<&StartupItem> = Vec::new();
     for item in &items {
-        // Canonical identity: the same physical registration seen through the
-        // 32-bit and 64-bit registry views (Wow6432Node) is ONE startup item.
         let canon_loc = item.location.to_lowercase()
             .replace("\\wow6432node", "").replace(" [registry32]", "").replace(" [registry64]", "");
         let key = format!("{}|{}|{}|{}", item.source.to_lowercase(), item.name.to_lowercase(), canon_loc, item.command.to_lowercase());
-        if seen.insert(key) { rows.push(item); }
+        if seen.insert(key) { routes.push(item); }
     }
-    rows.sort_by(|a, b| a.source.to_lowercase().cmp(&b.source.to_lowercase())
-        .then_with(|| a.human_name().to_lowercase().cmp(&b.human_name().to_lowercase())));
-    let enabled = rows.iter().filter(|r| r.enabled).count();
-    println!("STARTUP ITEMS total={} enabled={} disabled={} (all surfaces, duplicates removed)", rows.len(), enabled, rows.len() - enabled);
-    let mut current_source = String::new();
-    for item in rows {
-        if item.source != current_source {
-            current_source = item.source.clone();
-            println!("\n== {} ==", current_source);
+    let route_count = routes.len();
+
+    // 2) One process snapshot for measured RAM/CPU.
+    let procs = msm_core::runtime::snapshot_resources();
+    let mut by_path: std::collections::HashMap<String, (u64, f64, usize)> = std::collections::HashMap::new();
+    for p in &procs {
+        if p.executable_path.is_empty() { continue; }
+        let e = by_path.entry(p.executable_path.to_lowercase()).or_insert((0, 0.0, 0));
+        e.0 += p.working_set_bytes; e.1 += p.cpu_seconds; e.2 += 1;
+    }
+
+    const GENERIC_HOSTS: [&str; 20] = ["svchost.exe", "conhost.exe", "rundll32.exe", "dllhost.exe",
+        "taskhost.exe", "taskhostw.exe", "powershell.exe", "pwsh.exe", "cmd.exe", "wscript.exe",
+        "cscript.exe", "regsvr32.exe", "node.exe", "python.exe", "pythonw.exe", "java.exe", "javaw.exe", "explorer.exe", "msedgewebview2.exe", "dotnet.exe"];
+    let target_of = |item: &StartupItem| -> String {
+        if let Some((t, _)) = msm_core::humans::try_split_command(&item.command) {
+            let t = msm_core::util::expand_env(t.trim().trim_matches('"'));
+            if t.to_lowercase().ends_with(".exe") { return t; }
         }
-        let state = if item.id.starts_with("error|") { "ERROR" } else if item.enabled { "ON " } else { "OFF" };
-        let schedule = if item.schedule.trim().is_empty() {
-            item.status.split('\t').next().unwrap_or("").trim()
-        } else { item.schedule.trim() };
-        println!("[{}] {} | scope={} | {} | at={} | cmd={}",
-            state, item.human_name(), item.scope, schedule, item.location, item.command);
+        for t in &item.application_targets {
+            if t.to_lowercase().ends_with(".exe") { return t.clone(); }
+        }
+        String::new()
+    };
+    let file_name = |p: &str| p.rsplit('\\').next().unwrap_or("").to_lowercase();
+
+    // 3) Merge related routes into one app entry.
+    struct App<'a> {
+        key: String,
+        name: String,
+        routes: Vec<&'a StartupItem>,
+        targets: Vec<String>,
+        ram: u64,
+        cpu: f64,
+        proc_count: usize,
+        measured: bool,
+        any_enabled: bool,
+        all_enabled: bool,
+    }
+    let mut apps: Vec<App> = Vec::new();
+    let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for item in routes {
+        let target = target_of(item);
+        let generic = GENERIC_HOSTS.contains(&file_name(&target).as_str());
+        let identity = item.application_identity.trim().to_lowercase();
+        let key = if identity.starts_with("installed-product:") || identity.starts_with("package:") {
+            identity.clone()
+        } else if !target.is_empty() && !generic {
+            format!("exe:{}", target.to_lowercase())
+        } else if !target.is_empty() {
+            // Shared host (svchost & co): the app is the service/task, not the host.
+            format!("host:{}|{}", target.to_lowercase(), item.human_name().trim().to_lowercase())
+        } else {
+            format!("name:{}|{}", item.human_name().trim().to_lowercase(), item.application_root.trim().to_lowercase())
+        };
+        let idx = *index.entry(key.clone()).or_insert_with(|| {
+            apps.push(App { key: key.clone(), name: item.human_name().to_string(), routes: Vec::new(),
+                targets: Vec::new(), ram: 0, cpu: 0.0, proc_count: 0, measured: false,
+                any_enabled: false, all_enabled: true });
+            apps.len() - 1
+        });
+        let app = &mut apps[idx];
+        // Prefer the most human (longest non-generic) display name.
+        let hn = item.human_name();
+        if hn.len() > app.name.len() && !GENERIC_HOSTS.contains(&file_name(hn).as_str()) {
+            app.name = hn.to_string();
+        }
+        if !target.is_empty() && !app.targets.iter().any(|t| t.eq_ignore_ascii_case(&target)) {
+            app.targets.push(target);
+        }
+        for t in &item.application_targets {
+            if t.to_lowercase().ends_with(".exe") && !app.targets.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+                app.targets.push(t.clone());
+            }
+        }
+        app.any_enabled |= item.enabled;
+        app.all_enabled &= item.enabled;
+        app.routes.push(item);
+    }
+
+    // 4) Resources: measured from running processes, else estimated from exe size.
+    for app in &mut apps {
+        let mut ram = 0u64; let mut cpu = 0.0f64; let mut count = 0usize;
+        for t in &app.targets {
+            if GENERIC_HOSTS.contains(&file_name(t).as_str()) { continue; }
+            if let Some((r, c, n)) = by_path.get(&t.to_lowercase()) {
+                ram += r; cpu += c; count += n;
+            }
+        }
+        if count > 0 {
+            app.ram = ram; app.cpu = cpu; app.proc_count = count; app.measured = true;
+        } else {
+            // Estimate: largest target exe on disk (labelled est, never mixed silently).
+            let mut est = 0u64;
+            for t in &app.targets {
+                if let Ok(m) = std::fs::metadata(t) { est = est.max(m.len()); }
+            }
+            app.ram = est;
+        }
+        app.routes.sort_by(|a, b| a.source.to_lowercase().cmp(&b.source.to_lowercase())
+            .then_with(|| a.location.to_lowercase().cmp(&b.location.to_lowercase())));
+    }
+
+    // 5) Sort: enabled first by RAM desc then CPU desc; disabled after, same order.
+    apps.sort_by(|a, b| b.any_enabled.cmp(&a.any_enabled)
+        .then_with(|| b.ram.cmp(&a.ram))
+        .then_with(|| b.cpu.partial_cmp(&a.cpu).unwrap_or(std::cmp::Ordering::Equal))
+        .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+
+    let enabled_apps = apps.iter().filter(|a| a.any_enabled).count();
+    let fmt_ram = |bytes: u64| -> String {
+        if bytes >= 1_073_741_824 { format!("{:.2} GB", bytes as f64 / 1_073_741_824.0) }
+        else if bytes >= 1_048_576 { format!("{:.0} MB", bytes as f64 / 1_048_576.0) }
+        else if bytes >= 1024 { format!("{:.0} KB", bytes as f64 / 1024.0) }
+        else { format!("{} B", bytes) }
+    };
+
+    if args.iter().any(|a| a == "--json") {
+        let esc = msm_core::json::esc;
+        let mut out = String::from("[");
+        for (i, app) in apps.iter().enumerate() {
+            if i > 0 { out.push(','); }
+            let routes_json: Vec<String> = app.routes.iter().map(|r| format!(
+                "{{\"source\":\"{}\",\"scope\":\"{}\",\"location\":\"{}\",\"enabled\":{},\"command\":\"{}\"}}",
+                esc(&r.source), esc(&r.scope), esc(&r.location), r.enabled, esc(&r.command))).collect();
+            out.push_str(&format!(
+                "{{\"rank\":{},\"name\":\"{}\",\"key\":\"{}\",\"enabled\":{},\"allEnabled\":{},\"ramBytes\":{},\"ramMeasured\":{},\"cpuSeconds\":{:.1},\"processCount\":{},\"routeCount\":{},\"routes\":[{}]}}",
+                i + 1, esc(&app.name), esc(&app.key), app.any_enabled, app.all_enabled,
+                app.ram, app.measured, app.cpu, app.proc_count, app.routes.len(), routes_json.join(",")));
+        }
+        out.push(']');
+        println!("{}", out);
+        return 0;
+    }
+
+    println!("STARTUP APPS total={} enabled={} disabled={} routes={} (related routes merged into one app, no duplicates)",
+        apps.len(), enabled_apps, apps.len() - enabled_apps, route_count);
+    println!("Sorted by resource use, most first. RAM = measured working set of running processes; (est) = exe size, app not running.");
+    let mut section_enabled: Option<bool> = None;
+    let mut rank = 0usize;
+    for app in &apps {
+        if section_enabled != Some(app.any_enabled) {
+            section_enabled = Some(app.any_enabled);
+            println!("\n== {} ==", if app.any_enabled { "ENABLED (runs at boot/sign-in)" } else { "DISABLED" });
+            rank = 0;
+        }
+        rank += 1;
+        let state = if app.all_enabled { "ON " } else if app.any_enabled { "MIX" } else { "OFF" };
+        let ram = if app.measured {
+            format!("RAM {} ({} proc)", fmt_ram(app.ram), app.proc_count)
+        } else {
+            format!("RAM {} (est)", fmt_ram(app.ram))
+        };
+        let cpu = if app.measured && app.cpu >= 1.0 { format!(" CPU {:.0}s", app.cpu) } else { String::new() };
+        let main_cmd = app.routes.first().map(|r| r.command.as_str()).unwrap_or("");
+        println!("{:>4}. [{}] {} | {} |{} routes={} | cmd={}",
+            rank, state, app.name, ram, cpu, app.routes.len(), main_cmd);
+        for r in &app.routes {
+            let schedule = if r.schedule.trim().is_empty() {
+                r.status.split('\t').next().unwrap_or("").trim()
+            } else { r.schedule.trim() };
+            let schedule_short: String = schedule.chars().take(70).collect();
+            println!("       - [{}] {} | scope={} | {} | at={}",
+                if r.enabled { "ON " } else { "OFF" }, r.source, r.scope, schedule_short, r.location);
+        }
     }
     0
 }

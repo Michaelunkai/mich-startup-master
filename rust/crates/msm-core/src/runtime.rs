@@ -401,3 +401,57 @@ pub fn command_line_owns_path(command_line: &str, expected_path: &str) -> bool {
     }
     false
 }
+
+#[derive(Debug, Clone, Default)]
+pub struct ProcessResource {
+    pub process_id: u32,
+    pub executable_path: String,
+    pub working_set_bytes: u64,
+    pub cpu_seconds: f64,
+}
+
+/// One bounded snapshot of every process with measured RAM (working set)
+/// and total CPU time. Single ToolHelp walk, no WMI.
+pub fn snapshot_resources() -> Vec<ProcessResource> {
+    let map = device_map();
+    let mut rows = Vec::new();
+    for pid in process_ids() {
+        if pid == 0 { continue; }
+        unsafe {
+            let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { continue };
+            let path = read_image_path(handle, &map);
+            #[repr(C)]
+            struct ProcessMemoryCounters {
+                cb: u32, page_fault_count: u32, peak_working_set_size: usize,
+                working_set_size: usize, quota_peak_paged_pool_usage: usize,
+                quota_paged_pool_usage: usize, quota_peak_non_paged_pool_usage: usize,
+                quota_non_paged_pool_usage: usize, pagefile_usage: usize,
+                peak_pagefile_usage: usize,
+            }
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn K32GetProcessMemoryInfo(process: windows::Win32::Foundation::HANDLE,
+                    counters: *mut ProcessMemoryCounters, cb: u32) -> i32;
+                fn GetProcessTimes(process: windows::Win32::Foundation::HANDLE,
+                    creation: *mut u64, exit: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
+            }
+            let mut counters = ProcessMemoryCounters {
+                cb: std::mem::size_of::<ProcessMemoryCounters>() as u32, page_fault_count: 0,
+                peak_working_set_size: 0, working_set_size: 0, quota_peak_paged_pool_usage: 0,
+                quota_paged_pool_usage: 0, quota_peak_non_paged_pool_usage: 0,
+                quota_non_paged_pool_usage: 0, pagefile_usage: 0, peak_pagefile_usage: 0,
+            };
+            let ws = if K32GetProcessMemoryInfo(handle, &mut counters, counters.cb) != 0 {
+                counters.working_set_size as u64
+            } else { 0 };
+            let (mut creation, mut exit, mut kernel, mut user) = (0u64, 0u64, 0u64, 0u64);
+            let cpu = if GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) != 0 {
+                (kernel + user) as f64 / 10_000_000.0
+            } else { 0.0 };
+            let _ = CloseHandle(handle);
+            rows.push(ProcessResource { process_id: pid, executable_path: path,
+                working_set_bytes: ws, cpu_seconds: cpu });
+        }
+    }
+    rows
+}
