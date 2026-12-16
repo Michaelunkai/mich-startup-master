@@ -11,6 +11,7 @@ use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
 pub const COALESCE_MILLISECONDS: u64 = 1000;
 pub const MINIMUM_FIRE_MILLISECONDS: u64 = 5000;
+pub const BACKSTOP_MILLISECONDS: u64 = 15000;
 
 const REG_NOTIFY_LAST_SET: u32 = 0x0000_0004;
 const REG_NOTIFY_NAME: u32 = 0x0000_0008;
@@ -72,10 +73,18 @@ impl StartupChangeMonitor {
         let stopped = self.stopped.clone();
         if let Ok(handle) = std::thread::Builder::new().name("change-coalesce".into()).spawn(move || {
             let mut last_fire: Option<std::time::Instant> = None;
+            let mut last_check = std::time::Instant::now();
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(200));
                 if stopped.load(Ordering::SeqCst) {
                     return;
+                }
+                // Safety net: a lost OS notification can never hide a change for
+                // longer than BACKSTOP_MILLISECONDS; latch the pending marker.
+                if last_check.elapsed().as_millis() as u64 >= BACKSTOP_MILLISECONDS {
+                    last_check = std::time::Instant::now();
+                    let mut q = poke_state.queued.lock().unwrap();
+                    if q.is_none() { *q = Some(std::time::Instant::now() - std::time::Duration::from_millis(COALESCE_MILLISECONDS)); }
                 }
                 let queued = *poke_state.queued.lock().unwrap();
                 if let Some(queued_at) = queued {
@@ -227,4 +236,78 @@ fn watch_directory(path: &str, recursive: bool, stopped: &AtomicBool, poke_state
         }
     }
     unsafe { let _ = CloseHandle(directory); let _ = CloseHandle(event); }
+}
+
+#[cfg(test)]
+mod coalesce_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use std::time::{Duration, Instant};
+
+    fn counting_monitor() -> (StartupChangeMonitor, Arc<AtomicUsize>) {
+        let count = Arc::new(AtomicUsize::new(0));
+        let seen = count.clone();
+        let monitor = StartupChangeMonitor::new(move || { seen.fetch_add(1, Ordering::SeqCst); });
+        monitor.spawn_coalesce_timer();
+        (monitor, count)
+    }
+
+    fn wait_for(count: &AtomicUsize, target: usize, timeout: Duration) -> bool {
+        let began = Instant::now();
+        while began.elapsed() < timeout {
+            if count.load(Ordering::SeqCst) >= target { return true }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        count.load(Ordering::SeqCst) >= target
+    }
+
+    #[test]
+    fn backstop_fires_without_any_poke() {
+        let (_monitor, count) = counting_monitor();
+        assert!(wait_for(&count, 1, Duration::from_secs(19)), "15s backstop did not fire");
+    }
+
+    #[test]
+    fn burst_of_pokes_yields_one_callback() {
+        let (monitor, count) = counting_monitor();
+        for _ in 0..50 { monitor.poke(); }
+        assert!(wait_for(&count, 1, Duration::from_secs(4)));
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn poke_after_fire_yields_exactly_one_followup() {
+        let (monitor, count) = counting_monitor();
+        monitor.poke();
+        assert!(wait_for(&count, 1, Duration::from_secs(4)));
+        for _ in 0..10 { monitor.poke(); }
+        // Latched until the 5s throttle elapses; must not fire early.
+        std::thread::sleep(Duration::from_millis(2500));
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        assert!(wait_for(&count, 2, Duration::from_secs(8)));
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn recursive_directory_write_pokes_monitor() {
+        let root = std::env::temp_dir().join(format!("msm-watch-test-{}", std::process::id()));
+        let nested = root.join("a").join("b");
+        std::fs::create_dir_all(&nested).unwrap();
+        let (monitor, count) = counting_monitor();
+        monitor.watch_folder(root.to_str().unwrap(), true);
+        std::thread::sleep(Duration::from_millis(500));
+        std::fs::write(nested.join("task.txt"), b"x").unwrap();
+        let fired = wait_for(&count, 1, Duration::from_secs(6));
+        drop(monitor);
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(fired, "recursive write did not poke monitor");
+    }
+
+    #[test]
+    fn startup_approved_kinds_cover_run_and_startup_folder() {
+        assert!(STARTUP_APPROVED_KINDS.contains(&"Run"));
+        assert!(STARTUP_APPROVED_KINDS.contains(&"StartupFolder"));
+    }
 }

@@ -89,6 +89,7 @@ pub fn source_name(kind: &str, status: &str) -> String {
         "advanced" => decode_advanced(status).map(|r| r.source).unwrap_or_else(|_| "Advanced startup".into()),
         "folder" => "Startup Folder".into(),
         "service" => "Windows Service".into(),
+        "winsock" => "Winsock Provider".into(),
         "driver" => "System Driver".into(),
         "active" => "Active Setup".into(),
         "wmisub" => "WMI Event Consumer".into(),

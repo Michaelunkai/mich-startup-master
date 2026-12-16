@@ -28,6 +28,16 @@ pub fn ensure_mutation_authorized(item: &StartupItem, expert_confirmed: bool) ->
     Ok(())
 }
 
+/// A disabled route is re-listed as a different (disabled) row. Protect THAT row so the boot
+/// reconcile and the 5-minute guard switch it off again if a program puts it back.
+fn protect_disabled_twin(before: &StartupItem) {
+    let twins: Vec<StartupItem> = msm_core::scan::scan_all().into_iter()
+        .filter(|x| !x.enabled && x.name.eq_ignore_ascii_case(&before.name) && x.source == before.source)
+        .collect();
+    if twins.is_empty() { protected_disabled::protect(before); }
+    for t in &twins { protected_disabled::protect(t); }
+}
+
 pub fn disable(item: &StartupItem) -> Result<(), String> {
     disable_expert(item, false)
 }
@@ -37,7 +47,7 @@ pub fn disable_expert(item: &StartupItem, expert_confirmed: bool) -> Result<(), 
         ensure_mutation_authorized(item, expert_confirmed)?;
     }
     let owned = item.clone();
-    msm_state::coordinator::run(move || execute_with_snapshot("Disable", &owned, || disable_core(&owned)))?
+    msm_state::coordinator::run(move || execute_with_snapshot("Disable", &owned, || { let r = disable_core(&owned); if r.is_ok() { protect_disabled_twin(&owned); } r }))?
 }
 
 pub fn enable(item: &StartupItem) -> Result<(), String> {
@@ -69,7 +79,7 @@ fn lifted(item: &StartupItem) -> StartupItem {
 
 pub fn disable_forced(item: &StartupItem) -> Result<(), String> {
     let owned = lifted(item);
-    msm_state::coordinator::run(move || execute_with_snapshot("Disable", &owned, || disable_core(&owned)))?
+    msm_state::coordinator::run(move || execute_with_snapshot("Disable", &owned, || { let r = disable_core(&owned); if r.is_ok() { protect_disabled_twin(&owned); } r }))?
 }
 
 pub fn enable_forced(item: &StartupItem) -> Result<(), String> {
@@ -91,11 +101,13 @@ pub fn set_all_routes_enabled_forced(routes: &[StartupItem], enabled_state: bool
                 approval_data: item.approval_data.clone(),
             };
             let result = if enabled_state { enable_core(item) } else { disable_core(item) };
+            crate::audit::record(if enabled_state { "Enable" } else { "Disable" }, item, &crate::audit::stage_text(&result, None));
             match result {
                 Ok(()) => applied.push((item.clone(), snapshots)),
                 Err(error) => {
                     let mut rollback_errors = Vec::new();
-                    for (_, snapshots) in applied.iter().rev() {
+                    for (done, snapshots) in applied.iter().rev() {
+                        crate::audit::record("Rollback", done, "restore=begin");
                         rollback_errors.extend(restore_all(snapshots));
                     }
                     let route = if item.location.is_empty() { &item.id } else { &item.location };
@@ -160,17 +172,28 @@ fn execute_with_snapshot(operation: &str, item: &StartupItem, mutation: impl FnO
         item_enabled: item.enabled,
         approval_data: item.approval_data.clone(),
     };
-    match mutation() {
+    let outcome = mutation();
+    if outcome.is_ok() { crate::audit::record(operation, item, &crate::audit::stage_text(&outcome, None)); }
+    match outcome {
         Ok(()) => Ok(()),
         Err(error) => {
             let rollback_errors = restore_all(&snapshots);
+            crate::audit::record(operation, item, &crate::audit::stage_text(&Err(error.clone()), Some(&rollback_errors)));
             if rollback_errors.is_empty() {
-                Err(format!("{} failed; the Windows source and all intent stores were restored. Cause: {}", operation, error))
+                Err(format!("{} failed at stage {} (route {}); the Windows source and all intent stores were restored. Cause: {}", operation, failure_stage(item), if item.location.is_empty() { &item.id } else { &item.location }, error))
             } else {
                 Err(format!("{} failed and rollback was incomplete: {}. Cause: {}", operation, rollback_errors.join(" | "), error))
             }
         }
     }
+}
+
+/// Route kind that failed (the id prefix), so errors name the exact stage.
+pub fn failure_stage(item: &StartupItem) -> String {
+    let id = item.id.to_lowercase();
+    let kind = id.split('|').next().unwrap_or("");
+    if !item.approval_root.trim().is_empty() { return "StartupApproved metadata".into(); }
+    match kind { "task" => "scheduled task", "reg" => "registry Run value", "folder" => "Startup folder shortcut", "service" => "service", "driver" => "driver", "packaged" => "packaged startup task", "staleapproval" => "StartupApproved metadata", "" => "startup route", other => other }.to_string()
 }
 
 fn capture_source(item: &StartupItem, operation: &str) -> SourceSnapshot {
@@ -582,6 +605,10 @@ pub fn disable_core(item: &StartupItem) -> Result<(), String> {
         }
         return Ok(());
     }
+    if lower.starts_with("staleapproval|") {
+        // Orphan StartupApproved metadata: no launch route exists, so there is nothing to switch off.
+        return Ok(());
+    }
     if !item.approval_root.trim().is_empty() {
         let mut mutable = item.clone();
         msm_core::approvals::set_startup_approval(&mut mutable, false)?;
@@ -629,6 +656,9 @@ pub fn disable_core(item: &StartupItem) -> Result<(), String> {
     if lower.starts_with("wmisub|") {
         return disable_wmi_binding(item);
     }
+    if lower.starts_with("winsock|") {
+        return disable_winsock(item);
+    }
     Err(unsupported_message(item))
 }
 
@@ -648,6 +678,9 @@ pub fn enable_core(item: &StartupItem) -> Result<(), String> {
     let lower = id.to_lowercase();
     if lower.starts_with("legacy|") {
         return crate::managed::enable_legacy_v2(item);
+    }
+    if lower.starts_with("staleapproval|") {
+        return Err("Enable failed at stage StartupApproved metadata: this entry is leftover Windows approval metadata with no startup command behind it, so there is nothing to switch on.".into());
     }
     if !item.approval_root.trim().is_empty() {
         let mut mutable = item.clone();
@@ -682,6 +715,9 @@ pub fn enable_core(item: &StartupItem) -> Result<(), String> {
     }
     if lower.starts_with("disabled|wmisub|") {
         return restore_wmi_binding(item);
+    }
+    if lower.starts_with("disabled|winsock|") {
+        return restore_winsock(item);
     }
     if lower.starts_with("task|") {
         task_change_with_system_fallback(&item.location, "Enable")?;
@@ -925,7 +961,8 @@ fn disable_extension(item: &StartupItem) -> Result<(), String> {
     if !before.exists {
         return Err("Registry startup value changed after scanning; refresh before changing it".into());
     }
-    let after = RegistryValueState::missing();
+    // A service start type is never deleted: Disabled (4) is the real, reversible off state.
+    let after = if kind == "service-dependency" { RegistryValueState::build(true, msm_core::reg::RegKind::DWord, Some(&msm_core::reg::RegValue::DWord(4))) } else { RegistryValueState::missing() };
     let record = disabled::AdvancedDisabledState {
         version: 1, route_type: "extension".into(), source: item.source.clone(),
         root_name: root_name.clone(), sub_key: sub_key.clone(), value_name: value_name.clone(),
@@ -1168,6 +1205,39 @@ fn restore_service_or_driver(item: &StartupItem) -> Result<(), String> {
     Ok(())
 }
 
+fn disable_winsock(item: &StartupItem) -> Result<(), String> {
+    // id: winsock|<32|64>|<entry>|{provider guid}
+    let parts: Vec<&str> = item.id.split('|').collect();
+    if parts.len() < 4 { return Err("Malformed Winsock provider identity".into()) }
+    let catalog32 = parts[1] == "32";
+    let provider = parts[3];
+    let snapshot = msm_core::scan_extensions::winsock_snapshot(catalog32, provider)?;
+    let disabled_id = disabled::add("winsock", &item.name, &item.scope, &item.command, &item.location, &snapshot);
+    if let Err(e) = msm_core::scan_extensions::winsock_deinstall(catalog32, provider) {
+        disabled::remove(&disabled_id);
+        return Err(e);
+    }
+    if msm_core::scan_extensions::winsock_present(catalog32, provider) {
+        let _ = msm_core::scan_extensions::winsock_reinstall(&snapshot);
+        disabled::remove(&disabled_id);
+        return Err("Winsock provider is still in the catalog after removal; nothing was changed".into());
+    }
+    Ok(())
+}
+
+fn restore_winsock(item: &StartupItem) -> Result<(), String> {
+    let parts: Vec<&str> = item.status.split('\t').collect();
+    if parts.len() < 5 { return Err("Stored Winsock provider record is incomplete".into()) }
+    let catalog32 = parts[0] == "32";
+    if msm_core::scan_extensions::winsock_present(catalog32, parts[1]) {
+        disabled::remove(&item.id);
+        return Ok(());
+    }
+    msm_core::scan_extensions::winsock_reinstall(&item.status)?;
+    disabled::remove(&item.id);
+    Ok(())
+}
+
 fn disable_wmi_binding(item: &StartupItem) -> Result<(), String> {
     let disabled_id = disabled::add("wmisub", &item.name, &item.scope, &item.command, &item.location, &item.status);
     if let Err(e) = msm_state::wmi_guard::delete_binding(&item.location) {
@@ -1282,11 +1352,13 @@ fn set_all_routes_enabled(routes: &[StartupItem], enabled_state: bool, expert_co
                 approval_data: item.approval_data.clone(),
             };
             let result = if enabled_state { enable_core(item) } else { disable_core(item) };
+            crate::audit::record(if enabled_state { "Enable" } else { "Disable" }, item, &crate::audit::stage_text(&result, None));
             match result {
                 Ok(()) => applied.push((item.clone(), snapshots)),
                 Err(error) => {
                     let mut rollback_errors = Vec::new();
-                    for (_, snapshots) in applied.iter().rev() {
+                    for (done, snapshots) in applied.iter().rev() {
+                        crate::audit::record("Rollback", done, "restore=begin");
                         let errors = restore_all(snapshots);
                         rollback_errors.extend(errors);
                     }
@@ -1337,4 +1409,17 @@ fn task_change_with_system_fallback(location: &str, verb: &str) -> Result<(), St
     }
     let _ = msm_core::managed::run_checked("schtasks.exe", &format!("/Delete /F /TN {}", q(&helper)), 30_000);
     if ok { Ok(()) } else { Err(format!("{} (SYSTEM retry did not change it)", first)) }
+}
+
+#[cfg(test)]
+mod stale_tests {
+    use super::*;
+    #[test]
+    fn stale_approval_disable_is_noop_ok_and_enable_names_stage() {
+        let item = StartupItem { id: "staleapproval|a|b|c|d".into(), ..Default::default() };
+        assert!(disable_core(&item).is_ok());
+        let task = StartupItem { id: "task|x".into(), location: r"Ab".into(), ..Default::default() };
+        assert_eq!(failure_stage(&task), "scheduled task");
+        assert!(enable_core(&item).unwrap_err().contains("stage StartupApproved metadata"));
+    }
 }

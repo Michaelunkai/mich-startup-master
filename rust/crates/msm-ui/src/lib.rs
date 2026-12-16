@@ -3,6 +3,7 @@
 
 pub mod view;
 pub mod verify;
+pub mod appicon;
 
 pub use view::*;
 pub use verify::*;

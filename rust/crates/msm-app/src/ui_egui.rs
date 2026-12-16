@@ -157,9 +157,73 @@ fn measure(ui: &egui::Ui, text: &str, font: FontId) -> f32 {
 // ---------------------------------------------------------------------------
 // Worker plumbing
 // ---------------------------------------------------------------------------
+static SCAN_FAILURE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Hide this process's main window with Win32 (the egui Visible(false) command did not always take effect).
+fn hide_main_window_win32() {
+    use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, ShowWindow, SW_HIDE};
+    unsafe extern "system" fn callback(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {
+        let pid_self = lparam.0 as u32;
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid != pid_self || !IsWindowVisible(hwnd).as_bool() { return windows::core::BOOL(1); }
+        let mut title = [0u16; 128];
+        let length = GetWindowTextW(hwnd, &mut title);
+        if length > 0 && msm_core::paths::wide_to_string(&title[..length as usize]).starts_with("Mich Startup Master") {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+        windows::core::BOOL(1)
+    }
+    unsafe { let _ = EnumWindows(Some(callback), LPARAM(std::process::id() as isize)); }
+}
+
+/// True when this process owns a visible top-level window with the main title. Used to wake the UI when
+/// something other than the tray menu showed the window (a second launch calls ShowWindowAsync directly).
+fn main_window_visible() -> bool {
+    use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible};
+    struct Finder { visible: bool, pid: u32 }
+    unsafe extern "system" fn callback(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {
+        let finder = &mut *(lparam.0 as *mut Finder);
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid != finder.pid { return windows::core::BOOL(1); }
+        let mut title = [0u16; 128];
+        let length = GetWindowTextW(hwnd, &mut title);
+        if length > 0 && msm_core::paths::wide_to_string(&title[..length as usize]).starts_with("Mich Startup Master") && IsWindowVisible(hwnd).as_bool() {
+            finder.visible = true;
+            return windows::core::BOOL(0);
+        }
+        windows::core::BOOL(1)
+    }
+    let mut finder = Finder { visible: false, pid: std::process::id() };
+    unsafe { let _ = EnumWindows(Some(callback), LPARAM(&mut finder as *mut _ as isize)); }
+    finder.visible
+}
+
 struct ScanOutcome {
     items: Vec<StartupItem>,
     fresh: Option<String>,
+}
+
+/// Latest scan result only. A hidden (tray) window draws no frames, so nothing drains an
+/// unbounded channel there and every background scan piled up in memory (about 10 MB/min).
+/// One slot, newest wins; a pending "new item" name is kept so its pop-up is never lost.
+static SCAN_SLOT: std::sync::Mutex<Option<ScanOutcome>> = std::sync::Mutex::new(None);
+
+fn post_scan(mut outcome: ScanOutcome) {
+    let mut slot = SCAN_SLOT.lock().unwrap_or_else(|e| e.into_inner());
+    if outcome.fresh.is_none() {
+        if let Some(previous) = slot.take() {
+            outcome.fresh = previous.fresh;
+        }
+    }
+    *slot = Some(outcome);
+}
+
+fn take_scan() -> Option<ScanOutcome> {
+    SCAN_SLOT.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
 struct MutationOutcome {
@@ -186,6 +250,7 @@ struct AddDialog {
     program: String,
     arguments: String,
     quiet: bool,
+    error: String,
 }
 
 struct EditDialog {
@@ -211,6 +276,10 @@ pub struct MsmApp {
     scanning: Arc<AtomicBool>,
     status: String,
     status_is_error: bool,
+    /// A failure message stays on screen until this time even if a refresh finishes first,
+    /// so the cause can be read (the follow-up scan would otherwise replace it at once).
+    error_hold_until: f64,
+    gate: view::ActionGate,
     hidden_count: usize,
     undo: Option<(String, UndoAction, f64)>,
     scan_tx: Sender<ScanOutcome>,
@@ -219,23 +288,73 @@ pub struct MsmApp {
     mutation_rx: Receiver<MutationOutcome>,
     tray_rx: Receiver<TrayEvent>,
     add_dialog: Option<AddDialog>,
+    pending_confirm: Option<(String, String)>,
+    confirmed_key: Option<String>,
+    tray_opened: bool,
+    /// True while the window sits hidden in the tray: no UI is laid out and no rows are rebuilt, so a
+    /// hidden agent does not grow memory with every background scan (box 28).
+    window_hidden: bool,
+    rows_stale: bool,
+    start_frames: u32,
+    hidden_at: f64,
     edit_dialog: Option<EditDialog>,
     focus_search: bool,
     quitting: bool,
     hidden_note_shown: bool,
+    scroll_to_selected: bool,
 }
 
+static START_IN_TRAY: AtomicBool = AtomicBool::new(false);
+/// True once update() returned early because the window is hidden in the tray: background scans then
+/// do not wake the UI at all (no frame, no allocation); a tray/window event wakes it and drains SCAN_SLOT.
+static HIDDEN_IDLE: AtomicBool = AtomicBool::new(false);
+fn wake_ui(ctx: &Context) { if !HIDDEN_IDLE.load(Ordering::SeqCst) { ctx.request_repaint(); } }
+
+static LAST_FRAME_SECS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub fn run(start_in_tray: bool) -> i32 {
+    START_IN_TRAY.store(start_in_tray, Ordering::SeqCst);
+    // Smallest resources by default: a hidden egui window gets no frames, so a tiny watcher
+    // thread hands the working set back to Windows whenever no frame was drawn for 20 s.
+    std::thread::spawn(|| {
+        extern "system" {
+            fn K32EmptyWorkingSet(process: isize) -> i32;
+            fn GetCurrentProcess() -> isize;
+            fn GetProcessHeap() -> isize;
+            fn HeapCompact(heap: isize, flags: u32) -> usize;
+        }
+        let mut rounds = 0u32;
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            rounds += 1;
+            // Disabled stays disabled: every 5 minutes re-apply the guard to anything a program switched back on.
+            if rounds % 10 == 0 {
+                let _ = msm_state::protected_disabled::enforce_protected();
+            }
+            let now = (now_nanos() / 1_000_000_000) as u64;
+            if now.saturating_sub(LAST_FRAME_SECS.load(Ordering::SeqCst)) >= 20 {
+                // Hidden: also give free heap blocks back (decommit), so committed (private) memory does not creep after each scan.
+                unsafe { HeapCompact(GetProcessHeap(), 0); K32EmptyWorkingSet(GetCurrentProcess()); }
+            }
+        }
+    });
+    // Test hook: MSM_UI_SCALE=1.5|2.0 emulates a 150/200 percent display (UI scale and window size) without touching Windows settings.
+    let ui_scale: f32 = std::env::var("MSM_UI_SCALE").ok().and_then(|v| v.parse().ok()).filter(|v: &f32| *v >= 1.0 && *v <= 3.0).unwrap_or(0.0);
+    // The OS already scales the logical window size; only the UI scale is emulated, so the window never outgrows the screen.
+    let window_scale = 1.0_f32;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(WINDOW_TITLE)
-            .with_inner_size(Vec2::new(1380.0, 880.0))
+            .with_inner_size(Vec2::new(1380.0 * window_scale, 880.0 * window_scale))
             .with_min_inner_size(Vec2::new(940.0, 660.0))
             .with_visible(!start_in_tray),
         ..Default::default()
     };
+    // Test hook window (scaled screenshots): mouse passes through, so a stray click can never toggle a real startup entry.
+    let options = if ui_scale > 0.0 { eframe::NativeOptions { viewport: options.viewport.with_mouse_passthrough(true), ..options } } else { options };
     match eframe::run_native("MichStartupMaster", options, Box::new(|cc| {
         install_fonts(&cc.egui_ctx);
+        if ui_scale > 0.0 { cc.egui_ctx.set_pixels_per_point(ui_scale); }
         Ok(Box::new(MsmApp::new(&cc.egui_ctx)))
     })) {
         Ok(()) => 0,
@@ -266,6 +385,8 @@ impl MsmApp {
             scanning: Arc::new(AtomicBool::new(false)),
             status: "Scanning every startup surface\u{2026}".into(),
             status_is_error: false,
+            error_hold_until: 0.0,
+            gate: view::ActionGate::default(),
             hidden_count: msm_state::denied::list().len(),
             undo: None,
             scan_tx,
@@ -274,10 +395,18 @@ impl MsmApp {
             mutation_rx,
             tray_rx,
             add_dialog: None,
+            pending_confirm: None,
+            confirmed_key: None,
+            tray_opened: false,
+            window_hidden: START_IN_TRAY.load(Ordering::SeqCst),
+            rows_stale: false,
+            start_frames: 0,
+            hidden_at: -10.0,
             edit_dialog: None,
             focus_search: false,
             quitting: false,
             hidden_note_shown: false,
+            scroll_to_selected: false,
         };
         app.rebuild_rows();
         app.kick_scan(ctx);
@@ -321,22 +450,39 @@ impl MsmApp {
         let ctx = ctx.clone();
         std::thread::Builder::new().name("inventory-refresh".into()).spawn(move || {
             // Bounded: a hung provider surfaces as a skipped cycle, never a dead UI.
-            let scanned = msm_core::scan::scan_all_within(25_000);
+            // Resets the flag even if the scan panics, so the bar never sticks on "scanning".
+            struct Reset(Arc<AtomicBool>);
+            impl Drop for Reset { fn drop(&mut self) { self.0.store(false, Ordering::SeqCst); } }
+            let _reset = Reset(scanning.clone());
+            let scanned = match view::run_guarded_scan(|| msm_core::scan::scan_all_within(25_000)) {
+                Ok(scanned) => scanned,
+                Err(message) => { *SCAN_FAILURE.lock().unwrap() = Some(message); Err(String::new()) }
+            };
             let items = scanned.unwrap_or_default();
             if items.is_empty() {
-                scanning.store(false, Ordering::SeqCst);
+                wake_ui(&ctx);
                 return;
             }
             msm_state::first_seen::observe(&items);
             let fresh = msm_state::known::detect_new_with(&items);
             let fresh_name = fresh.first().map(|f| f.human_name().to_string());
             scanning.store(false, Ordering::SeqCst);
-            let _ = tx.send(ScanOutcome { items, fresh: fresh_name });
-            ctx.request_repaint();
+            let _ = &tx;
+            post_scan(ScanOutcome { items, fresh: fresh_name });
+            wake_ui(&ctx);
         }).ok();
     }
 
     fn start_change_monitor(&self, ctx: &Context) {
+        // A hidden window gets no timed frames: poll Win32 once a second and wake the UI when the window was shown by a second launch / taskbar.
+        static SHOWN_WATCH: std::sync::Once = std::sync::Once::new();
+        SHOWN_WATCH.call_once(|| {
+            let ctx = ctx.clone();
+            std::thread::Builder::new().name("shown-watch".into()).spawn(move || loop {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                if HIDDEN_IDLE.load(Ordering::SeqCst) && main_window_visible() { ctx.request_repaint(); }
+            }).ok();
+        });
         static STARTED: std::sync::Once = std::sync::Once::new();
         STARTED.call_once(|| {
             let tx = self.scan_tx.clone();
@@ -349,8 +495,9 @@ impl MsmApp {
                     // monitor instead refreshes by direct scan to keep this simple).
                     let items = msm_core::scan::scan_all();
                     msm_state::first_seen::observe(&items);
-                    let _ = tx.send(ScanOutcome { items, fresh: None });
-                    ctx.request_repaint();
+                    let _ = &tx;
+                    post_scan(ScanOutcome { items, fresh: None });
+                    wake_ui(&ctx);
                 }));
                 monitor.start();
                 loop { std::thread::sleep(std::time::Duration::from_secs(3600)); }
@@ -372,10 +519,12 @@ impl MsmApp {
     fn run_job(&mut self, ctx: &Context, working: impl Into<String>, note_routes: Option<Vec<StartupItem>>,
                job: impl FnOnce() -> Result<(String, Option<UndoAction>), String> + Send + 'static) {
         self.set_status(working.into(), false);
+        self.gate.force_begin();
         let tx = self.mutation_tx.clone();
         let ctx = ctx.clone();
         std::thread::Builder::new().name("msm-mutation".into()).spawn(move || {
-            let result = job();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job))
+                .unwrap_or_else(|_| Err("internal error while running the action".to_string()));
             let _ = tx.send(MutationOutcome { result, note_routes });
             ctx.request_repaint();
         }).ok();
@@ -384,11 +533,22 @@ impl MsmApp {
     fn toggle_row(&mut self, ctx: &Context, index: usize) {
         let Some(row) = self.rows.get(index).cloned() else { return };
         self.selected_key = Some(row.key.clone());
+        if self.gate.busy() {
+            self.set_status("Still working on the previous action - one moment.".into(), false);
+            return;
+        }
         let enable_requested = !row.effective_enabled();
         let candidates = view::bulk_state_candidates(&row, enable_requested);
         if candidates.is_empty() {
             self.set_status(format!("{} \u{2014} every entry is already {}.", row.display_name, if enable_requested { "on" } else { "off" }), false);
             return;
+        }
+        // Large or expert-level bulk actions ask first (small ones run straight away; Undo covers them).
+        if self.confirmed_key.take().as_deref() != Some(row.key.as_str()) {
+            if let Some(text) = view::bulk_confirm_text(&row, enable_requested) {
+                self.pending_confirm = Some((row.key.clone(), text));
+                return;
+            }
         }
         let label = row.display_name.clone();
         let count = candidates.len();
@@ -408,6 +568,10 @@ impl MsmApp {
     }
 
     fn toggle_route(&mut self, ctx: &Context, route: StartupItem) {
+        if self.gate.busy() {
+            self.set_status("Still working on the previous action - one moment.".into(), false);
+            return;
+        }
         let enable_requested = !route.enabled;
         let name = route.human_name().to_string();
         self.run_job(ctx,
@@ -579,6 +743,7 @@ struct Cols {
     toggle_x: f32,
     toggle_w: f32,
     chip_max: f32,
+    source_right: f32,
     row_h: f32,
     sub_h: f32,
 }
@@ -586,17 +751,17 @@ struct Cols {
 fn cols(width: f32) -> Cols {
     let margin = 24.0;
     let toggle_w = 38.0;
-    let toggle_x = width - margin - toggle_w;
-    let schedule_x = (width * 0.44).clamp(400.0, 640.0);
+    let view::ColumnLayout { toggle_x, chip_max, schedule_x, source_x, source_right } = view::column_layout(width, margin, toggle_w);
     Cols {
         width,
         margin,
         name_x: margin + 30.0,
         schedule_x,
-        source_x: schedule_x + 234.0,
+        source_x,
         toggle_x,
         toggle_w,
-        chip_max: 218.0,
+        chip_max,
+        source_right,
         row_h: 58.0,
         sub_h: 44.0,
     }
@@ -604,30 +769,88 @@ fn cols(width: f32) -> Cols {
 
 impl eframe::App for MsmApp {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        // Test hook MSM_SHOT_PATH: render-exact PNG of this window (no screen copy), then exit. Used with MSM_UI_SCALE.
+        if let Some(path) = std::env::var_os("MSM_SHOT_PATH") {
+            static FRAMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let n = FRAMES.fetch_add(1, Ordering::SeqCst);
+            ctx.request_repaint();
+            if n == 240 { ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default())); }
+            let shot = ctx.input(|i| i.events.iter().find_map(|e| if let egui::Event::Screenshot { image, .. } = e { Some(image.clone()) } else { None }));
+            if let Some(image) = shot {
+                let [w, h] = image.size;
+                let mut rgba = Vec::with_capacity(w * h * 4);
+                for p in &image.pixels { rgba.extend_from_slice(&[p.r(), p.g(), p.b(), 255]); }
+                if let Ok(file) = std::fs::File::create(&path) {
+                    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w as u32, h as u32);
+                    enc.set_color(png::ColorType::Rgba);
+                    enc.set_depth(png::BitDepth::Eight);
+                    if let Ok(mut writer) = enc.write_header() { let _ = writer.write_image_data(&rgba); }
+                }
+                println!("SHOT {} {}x{}", path.to_string_lossy(), w, h);
+                std::process::exit(0);
+            }
+        }
         let now = ctx.input(|i| i.time);
+        // Tray start: eframe/winit can show the window on its first presented frame even when it was created
+        // hidden, so keep it hidden for the first frames until the tray (or the user) asks to open it.
+        if START_IN_TRAY.load(Ordering::SeqCst) && !self.tray_opened && now < 5.0 {
+            self.start_frames += 1;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+        // Smallest resources by default: while the window stays hidden in the tray, hand the
+        // working set back to Windows every 30 s (and wake up only for that).
+        LAST_FRAME_SECS.store((now_nanos() / 1_000_000_000) as u64, Ordering::SeqCst);
         // Tray events.
+        let mut tray_open_seen = false;
         let quitting = tray_win::poll(&self.tray_rx, |event| match event {
             TrayEvent::Open => {
+                tray_open_seen = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             }
             TrayEvent::Refresh => self.kick_scan(ctx),
             TrayEvent::Quit => {}
         });
+        // Shown by something other than the tray menu (second launch, taskbar): wake up and draw.
+        let start_hold = START_IN_TRAY.load(Ordering::SeqCst) && !self.tray_opened && now < 5.0;
+        let shown_elsewhere = self.window_hidden && !start_hold && now - self.hidden_at > 2.0 && main_window_visible();
+        if tray_open_seen || shown_elsewhere {
+            self.tray_opened = true;
+            self.window_hidden = false;
+            HIDDEN_IDLE.store(false, Ordering::SeqCst);
+            if self.rows_stale { self.rebuild_rows(); self.rows_stale = false; }
+        }
         if quitting {
             self.quitting = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
+        // A held failure message expires after ERROR_HOLD_SECONDS even when no new scan lands.
+        if self.status_is_error && !view::error_hold_active(now, self.error_hold_until) {
+            let enabled = self.items.iter().filter(|x| x.enabled).count();
+            self.set_status(format!("{} startup entries - {} on - {} off - live monitoring on", self.items.len(), enabled, self.items.len() - enabled), false);
+        }
+        // A background scan that crashed reports one status line (no dialog).
+        if let Some(message) = SCAN_FAILURE.lock().unwrap().take() {
+            self.set_status(message, true);
+            self.error_hold_until = now + view::ERROR_HOLD_SECONDS;
+        }
+        // A scan that produced nothing never sends an outcome: do not leave "Scanning" on screen.
+        if !self.scanning.load(Ordering::SeqCst) && !self.gate.busy() && self.status.starts_with("Scanning") {
+            let enabled = self.items.iter().filter(|x| x.enabled).count();
+            self.set_status(format!("{} startup entries \u{00B7} {} on \u{00B7} {} off \u{00B7} last scan returned nothing new", self.items.len(), enabled, self.items.len() - enabled), false);
+        }
         // Scan outcomes.
         loop {
-            match self.scan_rx.try_recv() {
+            match take_scan().ok_or(TryRecvError::Empty) {
                 Ok(outcome) => {
                     self.items = outcome.items;
                     msm_state::cache::save(&self.items);
-                    self.rebuild_rows();
+                    if self.window_hidden { self.rows_stale = true; } else { self.rebuild_rows(); }
                     let enabled = self.items.iter().filter(|x| x.enabled).count();
-                    if let Some(name) = outcome.fresh {
+                    if now < self.error_hold_until {
+                        // Keep the failure readable; the list itself is already refreshed above.
+                    } else if let Some(name) = outcome.fresh {
                         self.set_status(format!("New startup entry detected: {} \u{2014} it is in the list now.", name), false);
                     } else {
                         self.set_status(format!("{} startup entries \u{00B7} {} on \u{00B7} {} off \u{00B7} live monitoring on", self.items.len(), enabled, self.items.len() - enabled), false);
@@ -641,6 +864,7 @@ impl eframe::App for MsmApp {
         loop {
             match self.mutation_rx.try_recv() {
                 Ok(outcome) => {
+                    self.gate.finish();
                     if let Some(routes) = &outcome.note_routes {
                         if outcome.result.is_ok() {
                             view::note_change(routes);
@@ -653,7 +877,10 @@ impl eframe::App for MsmApp {
                                 self.undo = Some((message, undo, now + 15.0));
                             }
                         }
-                        Err(error) => self.set_status(format!("Action failed \u{2014} everything was left unchanged. {}", error), true),
+                        Err(error) => {
+                            self.set_status(format!("Action failed \u{2014} everything was left unchanged. {}", error), true);
+                            self.error_hold_until = now + view::ERROR_HOLD_SECONDS;
+                        }
                     }
                     self.kick_scan(ctx);
                 }
@@ -673,12 +900,22 @@ impl eframe::App for MsmApp {
         if ctx.input(|i| i.viewport().close_requested()) && !self.quitting {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.window_hidden = true;
+            self.hidden_at = now;
+            hide_main_window_win32();
             if !self.hidden_note_shown {
                 self.set_status("Hidden to the tray \u{2014} the monitor keeps watching. Quit lives on the tray menu.".into(), false);
                 self.hidden_note_shown = true;
             }
         }
 
+        // Hidden in the tray: nothing is drawn, so no layout/galley/tessellation memory piles up per scan.
+        if self.window_hidden && !self.quitting {
+            HIDDEN_IDLE.store(true, Ordering::SeqCst);
+            // Cheap poll (the frame returns here, nothing is drawn): notices a window shown by a second launch / the taskbar.
+            ctx.request_repaint_after(std::time::Duration::from_secs(2));
+            return;
+        }
         self.toolbar(ctx, now);
         self.sort_header(ctx);
         self.status_bar(ctx, now);
@@ -716,7 +953,7 @@ fn is_new_row(row: &InventoryRow) -> bool {
 impl MsmApp {
     fn global_keys(&mut self, ctx: &Context) {
         let ctrl = ctx.input(|i| i.modifiers.ctrl);
-        let text_focused = ctx.memory(|m| m.has_focus(Id::new("msm-search")));
+        let text_focused = ctx.wants_keyboard_input() || self.add_dialog.is_some() || self.edit_dialog.is_some();
         if ctrl && ctx.input(|i| i.key_pressed(egui::Key::F)) {
             self.focus_search = true;
         }
@@ -741,17 +978,27 @@ impl MsmApp {
         }
         let down = ctx.input(|i| i.key_pressed(egui::Key::ArrowDown));
         let up = ctx.input(|i| i.key_pressed(egui::Key::ArrowUp));
-        if (down || up) && !self.rows.is_empty() {
+        if ctx.input(|i| i.key_pressed(egui::Key::ArrowRight)) && !text_focused {
+            if let Some(row) = self.selected_index().and_then(|i| self.rows.get(i)) {
+                if row.routes.len() > 1 { self.expanded.insert(row.key.clone()); }
+            }
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft)) && !text_focused {
+            if let Some(key) = self.selected_key.clone() { self.expanded.remove(&key); }
+        }
+        if (down || up) && !text_focused && !self.rows.is_empty() {
             let current = self.selected_index().unwrap_or(0);
             let next = if down { (current + 1).min(self.rows.len() - 1) } else { current.saturating_sub(1) };
             self.selected_key = Some(self.rows[next].key.clone());
+            self.scroll_to_selected = true;
             ctx.request_repaint();
         }
     }
 
     fn toolbar(&mut self, ctx: &Context, _now: f64) {
         egui::TopBottomPanel::top("toolbar").frame(egui::Frame::none().inner_margin(egui::Margin::symmetric(16, 10))).show(ctx, |ui| {
-            ui.horizontal(|ui| {
+            // Wrapped: at 150/200 percent display scale the toolbar is wider than the window, so it flows onto a second row instead of clipping buttons.
+            ui.horizontal_wrapped(|ui| {
                 ui.style_mut().spacing.item_spacing.x = 10.0;
                 // Brand.
                 let (brand_rect, _) = ui.allocate_exact_size(Vec2::new(16.0, 16.0), Sense::hover());
@@ -765,13 +1012,12 @@ impl MsmApp {
                 ui.painter().rect_filled(divider, 0.0, BORDER);
                 ui.add_space(16.0);
                 // Filters.
-                let enabled_count = self.items.iter().filter(|x| x.enabled).count();
-                let disabled_count = self.items.len() - enabled_count;
+                let counts = view::filter_counts(&self.items, self.hidden_count);
                 for (label, tag, count) in [
-                    ("All", "Apps", self.items.len()),
-                    ("On", "Enabled", enabled_count),
-                    ("Off", "Disabled", disabled_count),
-                    ("Hidden", "Hidden", self.hidden_count),
+                    ("All", "Apps", counts.all),
+                    ("On", "Enabled", counts.on),
+                    ("Off", "Disabled", counts.off),
+                    ("Hidden", "Hidden", counts.hidden),
                 ] {
                     let active = self.filter == tag;
                     let text = egui::RichText::new(format!("{} {}", label, count))
@@ -791,9 +1037,7 @@ impl MsmApp {
                     .hint_text("Search  (Ctrl+F)")
                     .desired_width(280.0)
                     .font(egui::TextStyle::Body);
-                if self.focus_search {
-                    search = search.id(Id::new("msm-search"));
-                }
+                search = search.id(Id::new("msm-search"));
                 let response = ui.add(search);
                 if self.focus_search {
                     response.request_focus();
@@ -964,6 +1208,10 @@ impl MsmApp {
         let (rect, response) = ui.allocate_exact_size(Vec2::new(width, group_h), Sense::click());
         let painter = ui.painter().with_clip_rect(rect);
         let selected = self.selected_key.as_deref() == Some(row.key.as_str());
+        if selected && self.scroll_to_selected {
+            ui.scroll_to_rect(rect, None);
+            self.scroll_to_selected = false;
+        }
 
         // Group face.
         let face = if selected { SELECTION }
@@ -1019,7 +1267,8 @@ impl MsmApp {
 
         // Status word — one calm encoding: On / Off / Mixed (+ route count).
         let status_label = if row.routes.len() > 1 {
-            format!("{} \u{00B7} {}", if all_enabled { "On" } else if all_disabled { "Off" } else { "Mixed" }, row.routes.len())
+            if all_enabled { format!("On \u{00B7} {}", row.routes.len()) } else if all_disabled { format!("Off \u{00B7} {}", row.routes.len()) }
+            else { format!("Mixed \u{00B7} {}/{} on", row.routes.iter().filter(|r| r.enabled).count(), row.routes.len()) }
         } else if all_enabled { "On".into() } else if all_disabled { "Off".into() } else { "Mixed".into() };
         let status_color = if all_enabled { GOOD } else if all_disabled { DANGER } else { ACCENT };
         let status_font = FontId::new(11.5, f_semi());
@@ -1044,8 +1293,8 @@ impl MsmApp {
         // Source (clipped so wide chips never collide with it).
         let source_zone = Rect::from_min_max(
             Pos2::new(rect.min.x + c.source_x, center_y - 8.0),
-            Pos2::new(rect.min.x + c.toggle_x - 86.0, center_y + 10.0));
-        let source_clip = ui.painter().with_clip_rect(source_zone.expand(40.0));
+            Pos2::new(rect.min.x + c.source_right.max(c.source_x + 40.0), center_y + 10.0));
+        let source_clip = ui.painter().with_clip_rect(source_zone.expand2(Vec2::new(0.0, 4.0)));
         let source_galley = elide(ui, &short_source(&row.source_text()), FontId::new(11.5, f_medium()), TEXT_MUTED, source_zone.width());
         source_clip.galley(source_zone.min, source_galley, TEXT_MUTED);
 
@@ -1062,6 +1311,11 @@ impl MsmApp {
         let target = if enabled { 1.0 } else { 0.0 };
         let t = ui.ctx().animate_value_with_time(Id::new(row.key.clone()).with("tg"), target, 0.16);
         draw_switch(&painter, track, t, ui.ctx().animate_value_with_time(Id::new(row.key.clone()).with("hover"), if response.hovered() { 1.0 } else { 0.0 }, 0.1));
+
+        if let Some(reason) = row.routes.iter().find_map(view::authority_tooltip) {
+            let hit = Rect::from_min_max(Pos2::new(rect.min.x + c.toggle_x - 130.0, rect.min.y), Pos2::new(rect.min.x + c.toggle_x + c.toggle_w, rect.min.y + c.row_h));
+            if ui.rect_contains_pointer(hit) { response.clone().on_hover_text(reason); }
+        }
 
         // Route count badge / expand affordance.
         if row.routes.len() > 1 {
@@ -1095,7 +1349,7 @@ impl MsmApp {
                 let zone_clip = ui.painter().with_clip_rect(zone);
                 let loc_galley = elide(ui, &route.location, FontId::new(11.0, f_mono()), TEXT_MUTED, zone.width());
                 zone_clip.galley(Pos2::new(zone.min.x, zone.min.y), loc_galley, TEXT_MUTED);
-                let cmd_galley = elide(ui, &route.command, FontId::new(11.0, f_mono()), mix(TEXT_MUTED, BG, 0.25), zone.width());
+                let cmd_galley = elide(ui, &view::subtitle_command(route), FontId::new(11.0, f_mono()), mix(TEXT_MUTED, BG, 0.25), zone.width());
                 zone_clip.galley(Pos2::new(zone.min.x, zone.min.y + 16.0), cmd_galley, TEXT_MUTED);
             }
         }
@@ -1132,15 +1386,20 @@ impl MsmApp {
         let row_clone = row.clone();
         let ctx2 = ctx.clone();
         // Hover reveal: full name, exact command, schedule, and every source.
-        let hover_full = {
-            let mut lines = vec![row.display_name.clone()];
-            for route in &row.routes {
-                lines.push(format!("{} \u{00B7} {} \u{00B7} {}", route.source, view::display_state(route), route.location));
-                lines.push(route.command.clone());
-            }
-            lines.join("\n")
-        };
-        let response = response.on_hover_text(hover_full);
+        // Anchored below the group (above when no room), never over the hovered row; shown only while hovered.
+        if response.hovered() && !response.context_menu_opened() {
+            let below = rect.max.y + 4.0 + 120.0 <= ctx.screen_rect().max.y;
+            let (pos, pivot) = if below { (Pos2::new(rect.min.x + c.name_x, rect.max.y + 4.0), Align2::LEFT_TOP) }
+                else { (Pos2::new(rect.min.x + c.name_x, rect.min.y - 4.0), Align2::LEFT_BOTTOM) };
+            egui::Area::new(Id::new(("row-tip", row.key.clone()))).order(egui::Order::Tooltip)
+                .fixed_pos(pos).pivot(pivot).interactable(false)
+                .show(ctx, |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.set_max_width(520.0);
+                        ui.label(view::row_tooltip(&row));
+                    });
+                });
+        }
         response.context_menu(|ui| {
             self.row_menu(ui, &ctx2, &row_clone);
         });
@@ -1172,6 +1431,11 @@ impl MsmApp {
         if ui.button("Copy command").clicked() {
             ctx.output_mut(|o| o.copied_text = row.primary_item().command.clone());
             self.set_status("Command copied.".into(), false);
+            ui.close_menu();
+        }
+        if ui.button("Copy details").clicked() {
+            ctx.output_mut(|o| o.copied_text = view::row_tooltip(row));
+            self.set_status("Details copied.".into(), false);
             ui.close_menu();
         }
         if ui.button("Copy startup data").clicked() {
@@ -1277,8 +1541,10 @@ impl MsmApp {
                 let right_width = 560.0f32.min(ui.available_width() * 0.6);
                 let left_budget = (ui.available_width() - right_width - 90.0).max(80.0);
                 let galley = elide(ui, &text, FontId::new(12.5, f_body()), color, left_budget);
-                let (galley_rect, _) = ui.allocate_exact_size(Vec2::new(galley.size().x + 2.0, galley.size().y), Sense::hover());
+                let (galley_rect, status_response) = ui.allocate_exact_size(Vec2::new(galley.size().x + 2.0, galley.size().y), Sense::hover());
                 ui.painter().galley(galley_rect.min, galley, color);
+                // The bar elides long messages; the full text (incl. the failure cause) is one hover away.
+                if !text.is_empty() { status_response.on_hover_text(&text); }
                 // Undo pill.
                 let pending_undo = self.undo.as_ref().map(|(_, undo, _)| undo.clone());
                 if let Some(undo) = pending_undo {
@@ -1291,16 +1557,18 @@ impl MsmApp {
                     ui.add_space(64.0);
                 }
                 with_right_layout(ui, |ui| {
-                    if self.scanning.load(Ordering::SeqCst) {
+                    let hold = self.status_is_error && view::error_hold_active(now, self.error_hold_until);
+                    let state = view::status_state(self.scanning.load(Ordering::SeqCst), self.gate.busy(), hold);
+                    if state == "scanning" || state == "working" {
                         let pulse = ((now * 2.0).fract() * 3.0) as usize;
                         let dots = ".".repeat(pulse + 1);
-                        ui.label(egui::RichText::new(format!("scanning{}", dots)).size(11.5).family(f_mono()).color(TEXT_MUTED));
+                        ui.label(egui::RichText::new(format!("{}{}", state, dots)).size(11.5).family(f_mono()).color(TEXT_MUTED));
+                    } else if state == "error" {
+                        ui.label(egui::RichText::new("error").size(11.5).family(f_mono()).color(DANGER));
                     } else {
                         ui.label(egui::RichText::new("live").size(11.5).family(f_mono()).color(GOOD));
                     }
-                    let enabled = self.items.iter().filter(|x| x.enabled).count();
-                    ui.label(egui::RichText::new(format!("{} entries \u{00B7} {} on \u{00B7} {} off \u{00B7} {} hidden",
-                        self.items.len(), enabled, self.items.len() - enabled, self.hidden_count))
+                    ui.label(egui::RichText::new(view::footer_counts_text(&view::filter_counts(&self.items, self.hidden_count)))
                         .size(11.5).family(f_mono()).color(TEXT_MUTED));
                 });
             });
@@ -1376,6 +1644,29 @@ impl MsmApp {
     }
 
     fn dialogs(&mut self, ctx: &Context) {
+        // Bulk-action confirmation.
+        if let Some((key, text)) = self.pending_confirm.clone() {
+            let mut decision: Option<bool> = None;
+            egui::Window::new("Confirm").collapsible(false).resizable(false).min_width(420.0)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.label(egui::RichText::new(text).size(13.0).family(f_body()).color(TEXT_MAIN));
+                    ui.add_space(8.0);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(egui::Button::new(egui::RichText::new("Confirm").family(f_semi()).size(13.0).color(BG)).fill(ACCENT)).clicked() { decision = Some(true); }
+                        if ui.button("Cancel").clicked() { decision = Some(false); }
+                    });
+                });
+            if let Some(confirmed) = decision {
+                self.pending_confirm = None;
+                if confirmed {
+                    if let Some(index) = self.rows.iter().position(|r| r.key == key) {
+                        self.confirmed_key = Some(key);
+                        self.toggle_row(ctx, index);
+                    }
+                }
+            }
+        }
         // Add dialog.
         let mut open_add = self.add_dialog.is_some();
         if open_add {
@@ -1411,10 +1702,17 @@ impl MsmApp {
                         }
                         ui.checkbox(&mut dialog.quiet, "Start quietly in the tray");
                     });
+                    if !dialog.error.is_empty() {
+                        ui.label(egui::RichText::new(dialog.error.clone()).size(12.5).family(f_body()).color(DANGER));
+                    }
                     ui.add_space(8.0);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.add(egui::Button::new(egui::RichText::new("Add").family(f_semi()).size(13.0).color(BG)).fill(ACCENT)).clicked() {
-                            let program = dialog.program.clone();
+                            let program = dialog.program.trim().trim_matches('"').to_string();
+                            if let Err(message) = view::validate_add_program(&program) {
+                                dialog.error = message;
+                            } else {
+                            dialog.error.clear();
                             let args = dialog.arguments.clone();
                             let quiet = dialog.quiet;
                             let name = {
@@ -1429,6 +1727,7 @@ impl MsmApp {
                                         Some(UndoAction::AddManaged { task })))
                             });
                             close = true;
+                            }
                         }
                         if ui.button("Cancel").clicked() { close = true; }
                     });
@@ -1487,7 +1786,7 @@ fn with_right_layout(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
 
 fn entry_hint(item: &StartupItem) -> String {
     let command = item.command.trim();
-    if command.is_empty() { item.location.clone() } else { command.to_string() }
+    if command.is_empty() { item.location.clone() } else { view::readable_command(command) }
 }
 
 fn short_source(source: &str) -> String {
@@ -1505,4 +1804,22 @@ fn draw_switch(painter: &egui::Painter, rect: Rect, t: f32, hover: f32) {
     let knob_color = if on > 0.5 { GOOD } else { TEXT_MUTED };
     painter.circle_filled(Pos2::new(knob_x + knob_r, rect.center().y), knob_r, knob_color);
     painter.circle_filled(Pos2::new(knob_x + knob_r, rect.center().y), knob_r - 2.0, mix(knob_color, if on > 0.5 { GOOD } else { SURFACE_2 }, 0.35));
+}
+
+#[cfg(test)]
+mod scan_slot_tests {
+    use super::*;
+
+    #[test]
+    fn scan_slot_keeps_only_newest_and_keeps_fresh_name() {
+        let _ = take_scan();
+        for _ in 0..1000 {
+            post_scan(ScanOutcome { items: Vec::new(), fresh: None });
+        }
+        post_scan(ScanOutcome { items: Vec::new(), fresh: Some("NewThing".into()) });
+        post_scan(ScanOutcome { items: Vec::new(), fresh: None });
+        let got = take_scan().expect("one outcome");
+        assert_eq!(got.fresh.as_deref(), Some("NewThing"));
+        assert!(take_scan().is_none(), "only one slot, never a queue");
+    }
 }

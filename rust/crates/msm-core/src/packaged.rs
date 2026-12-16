@@ -494,4 +494,23 @@ mod family_name_tests {
             r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\SystemAppData\5319275A.WhatsAppDesktop_cv1g1gvanyjgm\2defd21c"
         );
     }
+
+    #[test]
+    fn packaged_task_toggle_round_trips_and_reports_state_on_a_throwaway_key() {
+        // Throwaway AppModel key: never a real packaged app (family name is a fixture).
+        let name = "MsmFixture.PackagedToggle_zzzzzzzzzzzzz!FixtureTask";
+        let mut item = StartupItem { name: name.into(), source: "Packaged Startup Task".into(), enabled: true, ..StartupItem::new() };
+        set_packaged_startup_task_state(&mut item, false).unwrap();
+        assert_eq!(read_packaged_startup_task_state(name), Some(1));
+        assert!(!item.enabled);
+        set_packaged_startup_task_state(&mut item, true).unwrap();
+        assert_eq!(read_packaged_startup_task_state(name), Some(2));
+        resolve_packaged_startup_task_authority(&mut item, read_packaged_startup_task_state(name));
+        assert!(item.enabled && item.can_disable && item.status.contains("AppModel State=2"));
+        // Policy-controlled states report the block instead of a toggle.
+        let mut policy = StartupItem { name: name.into(), ..StartupItem::new() };
+        resolve_packaged_startup_task_authority(&mut policy, Some(3));
+        assert!(!policy.can_disable && policy.mutation_capability == "ExternalAuthority");
+        let _ = std::process::Command::new("reg").args(["delete", r"HKCU\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\SystemAppData\MsmFixture.PackagedToggle_zzzzzzzzzzzzz", "/f"]).output();
+    }
 }

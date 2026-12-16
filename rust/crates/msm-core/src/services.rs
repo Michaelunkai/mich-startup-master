@@ -196,12 +196,19 @@ pub fn audit_services_native(raw: &mut Vec<StartupItem>, drivers: bool) {
                 continue;
             }
             let mut config_buffer = vec![0u8; config_needed as usize];
-            let config = if QueryServiceConfigW(service, Some(config_buffer.as_mut_ptr() as *mut QUERY_SERVICE_CONFIGW), config_needed, &mut config_needed).is_ok() {
-                std::ptr::read(config_buffer.as_ptr() as *const QUERY_SERVICE_CONFIGW)
-            } else {
-                raw.push(error_item(&format!("Independent {}", source), "Machine", &name, "QueryServiceConfig failed"));
-                let _ = CloseServiceHandle(service);
-                continue;
+            let config = match QueryServiceConfigW(service, Some(config_buffer.as_mut_ptr() as *mut QUERY_SERVICE_CONFIGW), config_needed, &mut config_needed) {
+                Ok(()) => std::ptr::read(config_buffer.as_ptr() as *const QUERY_SERVICE_CONFIGW),
+                Err(error) => {
+                    // A service deleted while the catalog was enumerated (registry key already gone, or marked for
+                    // deletion) is no longer a startup surface: skip it instead of reporting a scan error.
+                    let code = error.code().0 as u32;
+                    let vanished = code == 0x8007_0002 || code == 0x8007_0430 || code == 0x8007_0424; // ERROR_FILE_NOT_FOUND, ERROR_SERVICE_MARKED_FOR_DELETE, ERROR_SERVICE_DOES_NOT_EXIST
+                    if !vanished {
+                        raw.push(error_item(&format!("Independent {}", source), "Machine", &name, "QueryServiceConfig failed"));
+                    }
+                    let _ = CloseServiceHandle(service);
+                    continue;
+                }
             };
             let binary = if config.lpBinaryPathName.is_null() { String::new() } else { config.lpBinaryPathName.to_string().unwrap_or_default() };
             let start_type = config.dwStartType.0;

@@ -11,7 +11,7 @@ members = [
 ]
 
 [workspace.package]
-version = "3.1.1"
+version = "3.2.0"
 edition = "2021"
 rust-version = "1.85"
 
@@ -19,7 +19,7 @@ rust-version = "1.85"
 opt-level = 3
 lto = "thin"
 codegen-units = 1
-panic = "abort"
+panic = "unwind"
 strip = "symbols"
 
 [workspace.dependencies]

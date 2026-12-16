@@ -7,8 +7,9 @@ fn main() {
         res.set_manifest(include_str!("app.manifest"));
         res.set("FileDescription", "Mich Startup Master");
         res.set("ProductName", "Mich Startup Master");
-        res.set("FileVersion", "3.0.0.0");
-        res.set("ProductVersion", "3.0.0.0");
+        let ver = format!("{}.0", std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "3.1.2".into()));
+        res.set("FileVersion", &ver);
+        res.set("ProductVersion", &ver);
         res.compile().expect("embed windows resources");
     }
 }

@@ -126,7 +126,7 @@ pub fn audit_startup_folders(raw: &mut Vec<StartupItem>) {
         }
     }
     for (folder, scope) in folders {
-        if !std::path::Path::new(&folder).is_dir() {
+        if !crate::paths::is_safe_system_volume_file_probe(&folder) || !std::path::Path::new(&folder).is_dir() {
             continue;
         }
         if let Ok(dir) = std::fs::read_dir(&folder) {

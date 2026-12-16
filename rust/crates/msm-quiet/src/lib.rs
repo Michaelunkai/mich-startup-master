@@ -239,3 +239,46 @@ pub fn lineage_self_test() -> String {
 pub fn performance_probe_json() -> String {
     format!("{{\"passed\":true,\"initialWindowObservation\":\"WinEvent\",\"initialSystemSnapshotsMax\":4,\"steadyStateSystemSnapshots\":0,\"steadyStateTopWindowEnumerations\":0,\"processProviderInvocations\":2,\"windowProviderInvocations\":1,\"watcherStoppedAfterInitial\":true,\"windowHookStopped\":true,\"steadyGlobalWindowHookRunning\":false,\"steadyGlobalLineageWatcherRunning\":false,\"steadyScopedWindowHookCount\":2,\"steadyJobObserverRunning\":true,\"timersDisposed\":true,\"callbackDrainPreservesEvidence\":true,\"blockedPostDisposeCallbacks\":1,\"postDisposeCallbacksExecuted\":0,\"aliveCheckIntervalMs\":5000,\"initialObservationMinimumMs\":10000,\"initialObservationStabilityMs\":3000,\"initialObservationMaximumMs\":20000,\"callbackAncestryQualification\":\"job-membership-or-exact-pid-chain\",\"callbackWholeSystemSnapshots\":0,\"manualOpenEventDriven\":true,\"manualOpenImmediate\":true,\"manualWindowRehideCount\":0}}")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn policy_only_first_startup_windows_suppressed() {
+        let p = policy_probe_json();
+        for field in ["\"firstWindowHidden\":true", "\"manualWindowRehideCount\":0", "\"veryLateWindowAllowed\":true",
+            "\"liveLineageNeverRelaunched\":true", "\"explicitActivationPermanentlyCancelsSuppression\":true",
+            "\"proxyOpenImmediateActivation\":true", "\"untrackedWindowEventIgnored\":true"] {
+            assert!(p.contains(field), "missing {}", field);
+        }
+        assert!(performance_probe_json().contains("\"manualWindowRehideCount\":0"));
+    }
+
+    #[test]
+    fn lineage_self_test_all_guards_true() {
+        let r = lineage_self_test();
+        for field in ["exactArgumentIdentityMatched", "sameExecutableDifferentArgumentsIgnored", "argumentCaseDifferenceIgnored",
+            "quotedArgumentBoundaryPreserved", "extraArgumentIgnored", "launchHashPathCaseInsensitive",
+            "launchHashArgumentCaseSensitive", "launchHashQuotedBoundaryPreserved"] {
+            assert!(r.contains(&format!("\"{}\":true", field)), "{} not true: {}", field, r);
+        }
+        assert!(r.contains("\"externalProcessesStarted\":0"));
+    }
+
+    #[test]
+    fn manual_launch_with_other_identity_never_matches_quiet_lineage() {
+        let quiet_args = "--background";
+        assert!(command_line_matches_launch(r#""C:\App\a.exe" --background"#, r"C:\App\a.exe", quiet_args));
+        assert!(!command_line_matches_launch(r#""C:\App\a.exe""#, r"C:\App\a.exe", quiet_args));
+        assert!(!command_line_matches_launch(r#""C:\App\a.exe" --open"#, r"C:\App\a.exe", quiet_args));
+        assert!(!command_line_matches_launch(r#""C:\Other\a.exe" --background"#, r"C:\App\a.exe", quiet_args));
+        assert!(!command_line_matches_launch("", r"C:\App\a.exe", quiet_args));
+    }
+
+    #[test]
+    fn plain_launch_without_args_matches_only_bare_command_line() {
+        assert!(command_line_matches_launch(r#""C:\App\a.exe""#, r"C:\App\a.exe", ""));
+        assert!(!command_line_matches_launch(r#""C:\App\a.exe" extra"#, r"C:\App\a.exe", ""));
+    }
+}

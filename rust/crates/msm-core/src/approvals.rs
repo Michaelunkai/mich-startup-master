@@ -214,7 +214,7 @@ pub fn apply_startup_approved(items: &mut Vec<StartupItem>, approvals: &[Startup
                 app_name: approval.name.clone(),
                 source: "Startup Approval".into(),
                 scope: approval.scope.clone(),
-                command: "Windows did not expose the launch command for this enabled startup approval".into(),
+                command: twin_command(items, &approval.name).unwrap_or_else(|| "Windows did not expose the launch command for this enabled startup approval".into()),
                 location: format!("{}\\{} :: {}", approval.root_name, approval.path, approval.name),
                 enabled: true,
                 can_disable: capability.can_mutate,
@@ -244,12 +244,20 @@ pub fn apply_startup_approved(items: &mut Vec<StartupItem>, approvals: &[Startup
                 command: format!("No matching live {} registration", approval.kind),
                 location: format!("{}\\{}", approval.root_name, approval.path),
                 enabled: false,
-                can_disable: false,
+                can_disable: true,
+                mutation_reason: "Already disabled: no live startup source exists for this leftover Explorer record, so nothing can start from it; disabling is a verified no-op".into(),
                 status: format!("Stale Explorer StartupApproved metadata; state=0x{:02X}; no Windows startup source was found", approval.data.first().copied().unwrap_or(0)),
                 ..StartupItem::new()
             });
         }
     }
+}
+
+/// Launch command of the Run-key / Startup-folder twin that carries the same name (any case).
+pub fn twin_command(items: &[StartupItem], name: &str) -> Option<String> {
+    items.iter()
+        .find(|i| (i.source == "Registry Run" || i.source == "Startup Folder") && i.name.trim().eq_ignore_ascii_case(name.trim()) && !i.command.trim().is_empty())
+        .map(|i| i.command.clone())
 }
 
 /// C# `SetStartupApproval` — exact-state toggle of the low enable bit.

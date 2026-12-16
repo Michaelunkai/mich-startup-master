@@ -208,7 +208,7 @@ pub fn add_winlogon_values(items: &mut Vec<StartupItem>, root: RegRoot, view: Re
             }
             let protected_default = is_protected_windows_winlogon_component(&value_name, component);
             let reason = if protected_default {
-                "Protected Windows Winlogon default; removing it could prevent a usable sign-in".to_string()
+                "Windows Winlogon default; disabling is reversible (exact value snapshot, re-enable restores it) but may prevent sign-in until re-enabled; expert confirmation required".to_string()
             } else if capability.can_mutate {
                 "Exact third-party component can be removed transactionally; reboot/sign-in is required".to_string()
             } else {
@@ -222,13 +222,12 @@ pub fn add_winlogon_values(items: &mut Vec<StartupItem>, root: RegRoot, view: Re
                 command: component.to_string(),
                 location: format!("{}\\{}\\{} [{}]", root_display(root), sub_key, value_name, view_label),
                 enabled: true,
-                can_disable: capability.can_mutate && !protected_default,
+                can_disable: capability.can_mutate,
                 status: format!("Winlogon {} component index={}; exact {}; {}", value_name, index, kind.as_str(), reason),
                 registry_view: view_label.into(),
-                mutation_capability: if protected_default { "ProtectedWindowsDefault".into() }
-                    else if capability.can_mutate { "TransactionalRegistryValue".into() } else { "ReadOnly".into() },
+                mutation_capability: if capability.can_mutate { "TransactionalRegistryValue".into() } else { "ReadOnly".into() },
                 mutation_reason: reason,
-                requires_expert_confirmation: !protected_default,
+                requires_expert_confirmation: true,
                 requires_elevation: capability.requires_elevation,
                 requires_reboot: true,
                 external_authority: capability.external_authority.clone(),

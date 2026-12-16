@@ -313,12 +313,26 @@ pub fn build_visible_rows_sorted(items: &[StartupItem], filter: &str, query: &st
                 let n = i.name.trim().to_lowercase();
                 (n.rsplit_once('.').map(|(stem, _)| stem.to_string()).unwrap_or(n), application_group_identity(i))
             }).collect();
+        // Approval-only and stale-metadata rows join the app row of their real twin (same name, any case).
+        let twin_key = |i: &StartupItem| -> String {
+            let n = i.name.trim().to_lowercase();
+            let n = n.strip_prefix("stale metadata: ").unwrap_or(&n).to_string();
+            n.rsplit('\\').next().unwrap_or("").to_string()
+        };
+        let is_meta = |i: &StartupItem| i.source == "Startup Approval" || i.source == "Stale Startup Metadata";
+        let twins: Vec<(String, String)> = visible.iter()
+            .filter(|i| !is_meta(i) && i.source != "Startup Command")
+            .flat_map(|i| { let id = application_group_identity(i); [(twin_key(i), id.clone()), (i.app_name.trim().to_lowercase(), id)] })
+            .filter(|(k, _)| !k.is_empty()).collect();
         for item in visible {
             // A WMI Startup Command projection joins the row of the Startup-folder shortcut it mirrors.
             let mirror_name = item.name.trim().to_lowercase();
             let identity = if item.source == "Startup Command" {
                 natives.iter().find(|(stem, _)| *stem == mirror_name).map(|(_, id)| id.clone())
                     .unwrap_or_else(|| application_group_identity(item))
+            } else if is_meta(item) {
+                let key = twin_key(item);
+                twins.iter().find(|(k, _)| *k == key).map(|(_, id)| id.clone()).unwrap_or_else(|| application_group_identity(item))
             } else { application_group_identity(item) };
             match groups.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case(&identity)) {
                 Some((_, group)) => group.push(item.clone()),
@@ -421,6 +435,90 @@ pub fn readable_disambiguator(identity: &str, item: &StartupItem) -> String {
     target_disambiguator(identity)
 }
 
+/// Honest one-line subtitle for rows whose launch command Windows never exposed.
+pub fn subtitle_command(item: &StartupItem) -> String {
+    if item.source == "Startup Approval" && item.command.starts_with("Windows did not expose") {
+        return format!("{} · {} · no launch command exposed by Windows", item.source, if item.enabled { "enabled" } else { "disabled" });
+    }
+    readable_command(&item.command)
+}
+
+/// One toggle action at a time: a rapid second click while a job runs is ignored, never queued.
+#[derive(Default, Debug)]
+pub struct ActionGate { running: usize }
+impl ActionGate {
+    pub fn try_begin(&mut self) -> bool { if self.running > 0 { false } else { self.running = 1; true } }
+    pub fn force_begin(&mut self) { self.running += 1; }
+    pub fn finish(&mut self) { self.running = self.running.saturating_sub(1); }
+    pub fn busy(&self) -> bool { self.running > 0 }
+}
+
+/// A failure message is held for 10 s so it can be read; after that, or when a fresh scan
+/// completes past the hold, the status returns to the live line.
+pub const ERROR_HOLD_SECONDS: f64 = 10.0;
+/// Add-dialog validation: the typed program must be an existing file (env vars expanded).
+pub fn validate_add_program(program: &str) -> Result<std::path::PathBuf, String> {
+    let program = program.trim().trim_matches('"');
+    if program.is_empty() {
+        return Err("Enter the full path of a program.".into());
+    }
+    let expanded = std::path::PathBuf::from(msm_core::util::expand_env(program));
+    if !expanded.is_file() {
+        return Err(format!("Not found: {} \u{2014} enter the full path of an existing program file.", program));
+    }
+    Ok(expanded)
+}
+
+pub fn error_hold_active(now: f64, hold_until: f64) -> bool { now < hold_until }
+
+/// Row hover text: full name, schedule, every source with its readable command.
+/// Bounded so a 39-route app never produces a screen-high tooltip.
+pub fn row_tooltip(row: &InventoryRow) -> String {
+    let mut lines = vec![row.display_name.clone()];
+    let schedule = row.schedule_text();
+    if !schedule.is_empty() { lines.push(format!("Schedule: {}", schedule)); }
+    for route in &row.routes {
+        lines.push(format!("{} \u{00B7} {} \u{00B7} {}", route.source, display_state(route), route.location));
+        lines.push(subtitle_command(route));
+    }
+    let text = lines.join("\n");
+    if text.chars().count() > 2400 {
+        let cut: String = text.chars().take(2400).collect();
+        format!("{}\n\u{2026} {} routes in total \u{2014} expand the row to see each one.", cut, row.routes.len())
+    } else { text }
+}
+
+/// Command text for people: a Quiet-mode wrapper carries its real target as a base64 payload
+/// (`--tray-run <base64>`); show the decoded target instead of the raw encoding.
+pub fn readable_command(command: &str) -> String {
+    if let Some((target, arguments)) = msm_core::humans::try_decode_tray_payload(command) {
+        let target = target.trim();
+        if !target.is_empty() {
+            let arguments = arguments.trim();
+            return if arguments.is_empty() {
+                format!("Quiet tray launch \u{2192} {}", target)
+            } else {
+                format!("Quiet tray launch \u{2192} {} {}", target, arguments)
+            };
+        }
+    }
+    command.to_string()
+}
+
+#[cfg(test)]
+mod readable_command_tests {
+    use super::readable_command;
+
+    #[test]
+    fn decodes_tray_payload_and_keeps_plain_commands() {
+        let wrapped = "C:\\x\\MichStartupMaster.exe --tray-run RjpcYmFja3VwXHdpbmRvd3NhcHBzXGluc3RhbGxlZFxoYW5keVxoYW5keS5leGUK";
+        let shown = readable_command(wrapped);
+        assert!(shown.contains("F:\\backup\\windowsapps\\installed\\handy\\handy.exe"), "{}", shown);
+        assert!(!shown.contains("RjpcYm"), "{}", shown);
+        assert_eq!(readable_command("C:\\a\\b.exe /x"), "C:\\a\\b.exe /x");
+    }
+}
+
 pub fn target_disambiguator(identity: &str) -> String {
     let mut value = identity.to_string();
     if let Some(stripped) = value.strip_prefix("path:") {
@@ -480,6 +578,26 @@ pub fn bulk_state_candidates(row: &InventoryRow, enabled_state: bool) -> Vec<Sta
         .collect()
 }
 
+/// Confirmation text for a bulk action (many routes, or any expert-level route); `None` when the
+/// action is small and ordinary enough to run straight away (Undo covers it).
+pub fn bulk_confirm_text(row: &InventoryRow, enable: bool) -> Option<String> {
+    let candidates = bulk_state_candidates(row, enable);
+    let total = candidates.len();
+    let expert = candidates.iter().filter(|route| route.requires_expert_confirmation).count();
+    let external = candidates.iter().filter(|route| !route.external_authority.trim().is_empty()).count();
+    if total == 0 || (total < 5 && expert == 0 && external == 0) { return None; }
+    let verb = if enable { "Enable" } else { "Disable" };
+    let mut text = format!("{} {} startup {} for {}?", verb, total, if total == 1 { "entry" } else { "entries" }, row.display_name);
+    if expert > 0 {
+        text.push_str(&format!("\n{} of them {} expert-level (boot or system) and can affect how Windows starts.", expert, if expert == 1 { "is" } else { "are" }));
+    }
+    if external > 0 {
+        text.push_str(&format!("\n{} of them {} controlled by another program that may undo the change.", external, if external == 1 { "is" } else { "are" }));
+    }
+    text.push_str("\nYou can undo this right after.");
+    Some(text)
+}
+
 pub fn can_bulk_set_enabled(row: &InventoryRow, enabled_state: bool) -> bool {
     if !row.is_ambiguous() { return false; }
     let candidates = bulk_state_candidates(row, enabled_state);
@@ -516,4 +634,58 @@ pub fn build_startup_export_tsv(items: &[StartupItem]) -> String {
         output.push_str(&fields.join("\t"));
     }
     output
+}
+
+// ---------------------------------------------------------------------------
+// UI logic kept headless so --ui-self-test can prove it.
+// ---------------------------------------------------------------------------
+
+/// Status-bar state: a held failure wins, then a running scan, then a running action, else live.
+pub fn status_state(scanning: bool, busy: bool, error_hold: bool) -> &'static str {
+    if error_hold { "error" } else if scanning { "scanning" } else if busy { "working" } else { "live" }
+}
+
+/// Counts shown by the filter chips and the footer; both read this one struct so they can never disagree.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FilterCounts { pub all: usize, pub on: usize, pub off: usize, pub hidden: usize }
+
+pub fn filter_counts(items: &[StartupItem], hidden: usize) -> FilterCounts {
+    let on = items.iter().filter(|x| x.enabled).count();
+    FilterCounts { all: items.len(), on, off: items.len() - on, hidden }
+}
+
+pub fn footer_counts_text(c: &FilterCounts) -> String {
+    format!("{} entries \u{00B7} {} on \u{00B7} {} off \u{00B7} {} hidden", c.all, c.on, c.off, c.hidden)
+}
+
+/// Column positions for a window width (px). The source column sits between the schedule chip and the impact column.
+#[derive(Clone, Copy, Debug)]
+pub struct ColumnLayout { pub toggle_x: f32, pub chip_max: f32, pub schedule_x: f32, pub source_x: f32, pub source_right: f32 }
+
+pub fn column_layout(width: f32, margin: f32, toggle_w: f32) -> ColumnLayout {
+    let toggle_x = width - margin - toggle_w;
+    // Narrow windows (~900px): smaller schedule chip, source column bounded by the impact column.
+    let chip_max = if width < 1100.0 { 150.0 } else { 218.0 };
+    // "Medium impact" at 11.5 pt is ~126 px wide: the impact column reserves 136.
+    let source_right = toggle_x - 26.0 - 136.0;
+    // The source column keeps at least 150 px ("Scheduled Task", "Startup Approval" fit): the schedule column moves left first.
+    let schedule_x = (width * 0.44).clamp(340.0, 640.0).min(source_right - 150.0 - chip_max - 16.0).max(260.0);
+    let source_x = schedule_x + chip_max + 16.0;
+    ColumnLayout { toggle_x, chip_max, schedule_x, source_x, source_right }
+}
+
+/// Tooltip text for a route whose state is governed by something outside Startup Master.
+pub fn authority_tooltip(route: &StartupItem) -> Option<String> {
+    let authority = route.external_authority.trim();
+    if authority.is_empty() { return None; }
+    let mut text = format!("Controlled by {} \u{2014} Startup Master cannot change this entry.", authority);
+    let reason = route.mutation_reason.trim();
+    if !reason.is_empty() { text.push(' '); text.push_str(reason); }
+    Some(text)
+}
+
+/// Runs a scan job; a panic inside it becomes a status message instead of a crash or a dialog.
+pub fn run_guarded_scan<T>(job: impl FnOnce() -> T) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(job))
+        .map_err(|_| "Scan failed unexpectedly \u{2014} showing the last known list; it retries on the next refresh.".to_string())
 }

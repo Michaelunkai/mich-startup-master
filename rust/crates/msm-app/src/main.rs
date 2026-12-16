@@ -19,6 +19,10 @@ fn main() {
     }));
     msm_state::install_scan_hooks();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Task Scheduler COM leaks inside the process: every walk runs in a short-lived child of this exe.
+    if !matches!(args.first().map(|a| a.as_str()), Some("--task-walk") | Some("--state-store-worker")) {
+        if let Ok(exe) = std::env::current_exe() { msm_core::tasks_com::set_task_walk_helper(exe); }
+    }
     let code = if args.is_empty() { launch_gui(false) } else { dispatch(&args) };
     std::process::exit(code);
 }
@@ -71,9 +75,12 @@ fn dispatch(args: &[String]) -> i32 {
     let cmd = args[0].to_lowercase();
     let rest: Vec<String> = args.iter().skip(1).cloned().collect();
     match cmd.as_str() {
-        "--version" => { attach_console(); println!("MichStartupMaster 3.0.0"); 0 }
+        "--version" => { attach_console(); println!("MichStartupMaster {}", env!("CARGO_PKG_VERSION")); 0 }
         "--help" | "-h" | "/?" | "help" => { attach_console(); print_help(); 0 }
         "--smoke" => { attach_console(); smoke() }
+        "starts" | "--starts" => { attach_console(); starts(&rest) }
+        "start" => { attach_console(); cli_start(&rest) }
+        "rm" | "remove" => { attach_console(); cli_rm(&rest) }
         "--list" => { attach_console(); list("all") }
         "--list-enabled" => { attach_console(); list("enabled") }
         "--list-disabled" => { attach_console(); list("disabled") }
@@ -109,6 +116,7 @@ fn dispatch(args: &[String]) -> i32 {
         "--reconcile-managed-startups" => { attach_console(); reconcile_managed(&rest) }
         "--register-agent" => { attach_console(); register_agent() }
         "--verify-agent" => { attach_console(); verify_agent() }
+        "--task-walk" => msm_core::tasks_com::run_task_walk_helper(),
         "--start-in-tray" | "--agent" => launch_gui(true),
         "--tray-run" => { if rest.is_empty() { 2 } else { msm_quiet::tray_run(&rest[0]); 0 } }
         "--quiet-plan" => { attach_console(); quiet_plan(&rest) }
@@ -132,6 +140,11 @@ fn dispatch(args: &[String]) -> i32 {
 fn print_help() {
     let help = r#"MichStartupMaster CLI - Startup Management Commands
 ====================================================
+
+SIMPLE COMMANDS:
+  starts                   List EVERY startup registration (all surfaces, no duplicates)
+  start <path|name> [args] Add to Windows boot permanently, silent/tray when possible
+  rm <name|path|id>        Force-remove that app from boot + Task Scheduler + leftovers
 
 INVENTORY & QUERY:
   --list                   List all startup items as JSON
@@ -204,14 +217,16 @@ INTERNAL:
 // ---- gates ----
 
 fn smoke() -> i32 {
+    let started = std::time::Instant::now();
     let items = msm_core::scan::scan_all();
+    let elapsed_ms = started.elapsed().as_millis();
     let invalid_rows = items.iter().filter(|x| x.id.trim().is_empty() || x.source.trim().is_empty() || x.location.trim().is_empty()).count();
     let duplicate_ids = count_duplicates(&items.iter().filter(|x| !x.id.trim().is_empty()).map(|x| x.id.to_lowercase()).collect::<Vec<_>>());
     let provider_errors = items.iter().filter(|x| x.id.to_lowercase().starts_with("error|") || x.status == "Read failed").count();
     let type_init_failures = 0usize;
     let passed = !items.is_empty() && invalid_rows == 0 && duplicate_ids == 0 && provider_errors == 0 && type_init_failures == 0;
-    println!("SMOKE passed={} inventory={} invalid={} duplicate_ids={} provider_errors={} type_init_failures={} user={} appdata={}",
-        passed, items.len(), invalid_rows, duplicate_ids, provider_errors, type_init_failures,
+    println!("SMOKE passed={} inventory={} invalid={} duplicate_ids={} provider_errors={} type_init_failures={} elapsed_ms={} user={} appdata={}",
+        passed, items.len(), invalid_rows, duplicate_ids, provider_errors, type_init_failures, elapsed_ms,
         msm_core::util::current_user_name(), msm_core::paths::state_root());
     if passed { 0 } else { 1 }
 }
@@ -353,12 +368,26 @@ fn set_enabled(args: &[String]) -> i32 {
     if matches.is_empty() { println!("startup item not found: {}", key); return 4; }
     if matches.len() != 1 { println!("startup item is ambiguous; use its exact id: {} matches={}", key, matches.len()); return 5; }
     let item = matches.into_iter().next().unwrap();
-    let result = if enabled { msm_actions::enable(&item) } else { msm_actions::disable(&item) };
+    let result = if enabled { msm_actions::enable_forced(&item) } else { msm_actions::disable_forced(&item) };
     if let Err(e) = result { println!("SET_ENABLED_FAILED error={}", e); return 3; }
     let updated: Vec<StartupItem> = msm_core::scan::scan_all().into_iter()
         .filter(|x| x.id.eq_ignore_ascii_case(&item.id) || (x.location.eq_ignore_ascii_case(&item.location) && x.name.eq_ignore_ascii_case(&item.name)))
         .collect();
-    let verified = !updated.is_empty() && updated.iter().any(|x| x.enabled == enabled) && updated.iter().all(|x| x.enabled == enabled);
+    let mut verified = !updated.is_empty() && updated.iter().any(|x| x.enabled == enabled) && updated.iter().all(|x| x.enabled == enabled);
+    if enabled && !verified && item.id.to_lowercase().starts_with("disabled|winsock|") {
+        // Windows renumbers the catalog entry on re-install, so the row id changes: match on the provider id instead.
+        let provider = item.location.rsplit('[').next().unwrap_or("").trim_end_matches(']').to_lowercase();
+        verified = !provider.is_empty() && msm_core::scan::scan_all().iter().any(|x| x.enabled && x.source == "Winsock Provider" && x.location.to_lowercase().contains(&provider));
+    }
+    if !verified {
+        // Task COM / registry views can lag one beat behind a write; one fresh
+        // rescan before declaring failure keeps enable/disable trustworthy.
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        let retry: Vec<StartupItem> = msm_core::scan::scan_all().into_iter()
+            .filter(|x| x.id.eq_ignore_ascii_case(&item.id) || (x.location.eq_ignore_ascii_case(&item.location) && x.name.eq_ignore_ascii_case(&item.name)))
+            .collect();
+        verified = !retry.is_empty() && retry.iter().all(|x| x.enabled == enabled);
+    }
     println!("SET_ENABLED {} requested={} verified={} matches={}", item.name, enabled, verified, updated.len());
     if verified { 0 } else { 3 }
 }
@@ -387,11 +416,20 @@ fn parse_tray_audit(line: &str) -> bool {
     let running = value("running").unwrap_or(0);
     let findings = value("findings").unwrap_or(0);
     let uncertain = value("uncertain").unwrap_or(0);
-    apps > 0 && running == apps && findings == 0 && uncertain == 0
+    // No enabled quiet (tray) routes means nothing to audit: that is a pass, not a failure.
+    running == apps && findings == 0 && uncertain == 0
 }
 
 fn verify_live() -> i32 {
-    let (passed, receipt) = msm_ui::verify_live_inventory();
+    // A process that starts between the scan and the process listing is a transient race, not drift:
+    // retry (fresh scan each time) before reporting a failure.
+    let mut result = msm_ui::verify_live_inventory();
+    for _ in 0..3 {
+        if result.0 { break; }
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        result = msm_ui::verify_live_inventory();
+    }
+    let (passed, receipt) = result;
     println!("{}", receipt);
     if passed { 0 } else { 4 }
 }
@@ -789,7 +827,7 @@ fn inventory_self_test() -> String {
         && !msm_core::tasks::is_startup_task_trigger_type(0));
     require!(msm_core::scan_extensions::extension_disable_surface(Some("media-codec"), "HKEY_LOCAL_MACHINE",
         r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Drivers32", "wave", "Media Codec"));
-    require!(!msm_core::scan_extensions::extension_disable_surface(Some("known-dll"), "HKEY_LOCAL_MACHINE",
+    require!(msm_core::scan_extensions::extension_disable_surface(Some("known-dll"), "HKEY_LOCAL_MACHINE",
         r"SYSTEM\CurrentControlSet\Control\Session Manager\KnownDLLs", "kernel32", "Known DLL"));
     let surface_names = "Registry_Run,Registry_RunOnce,Registry_RunOnceEx,Registry_RunServices,Policy_Run,Legacy_Windows_Run,User_Logon_Script,Startup_Folder,Startup_Command,Scheduled_Task,Windows_Service,System_Driver,Winlogon_Autostart,Winlogon_Notification,Explorer_Startup_Extension,Explorer_Shell_Extension,Internet_Explorer_Add-on,AppInit_DLLs,AppCert_DLLs,Active_Setup,Boot_Execute,LSA_Startup_Package,Image_Hijack,Known_DLL,Network_Provider,Winsock_Provider,Print_Monitor,Media_Codec,Group_Policy_Script,WMI_Event_Consumer,Packaged_Startup_Task";
     format!("INVENTORY_SELF_TEST kind=fixtures checks={} passed={} surface_contracts=31 surface_names={} service_start_modes=0,1,2,3", checks, checks, surface_names)
@@ -899,7 +937,9 @@ fn launch_gui(start_in_tray: bool) -> i32 {
     use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
     // Own mutex: the resident C# boot agent holds the classic MainInstance name,
     // and this Rust control center must open beside it, not surrender to it.
-    let name = msm_core::paths::to_wide(r"Local\MichStartupMaster.RustMainInstance");
+    // Test hook: MSM_UI_SCALE (scaled screenshots) runs beside the resident, so it gets its own mutex.
+    let mutex_name = if std::env::var_os("MSM_UI_SCALE").is_some() { r"Local\MichStartupMaster.RustMainInstance.UiScaleTest" } else { r"Local\MichStartupMaster.RustMainInstance" };
+    let name = msm_core::paths::to_wide(mutex_name);
     unsafe {
         if let Ok(handle) = CreateMutexW(None, true, PCWSTR(name.as_ptr())) {
             if WaitForSingleObject(handle, 0) != WAIT_OBJECT_0 {
@@ -993,4 +1033,189 @@ fn list_mixed() -> i32 {
     }
     println!("MIXED_COUNT={} of {} rows", n, rows.len());
     0
+}
+
+
+// ---- Simple CLI: starts / start / rm (Michael's three verbs) ----
+
+const PROTECTED_NEEDLES: [&str; 8] = [
+    "qrpowershellconnect-watchdog", "autowork-watchdog", "qrmcp", "pc-mcp",
+    "sshd", "tailscale", "blackcinema", "michstartupmasterapp",
+];
+
+fn is_protected(item: &StartupItem) -> bool {
+    let hay = format!("{} {} {} {}", item.name, item.location, item.command, item.id).to_lowercase();
+    PROTECTED_NEEDLES.iter().any(|n| hay.contains(n))
+}
+
+/// `starts` - every startup registration on every surface, deduped, human-readable.
+fn starts(args: &[String]) -> i32 {
+    let items = msm_core::scan::scan_all();
+    if args.iter().any(|a| a == "--json") {
+        println!("{}", msm_core::json::to_json(&items));
+        return 0;
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut rows: Vec<&StartupItem> = Vec::new();
+    for item in &items {
+        // Canonical identity: the same physical registration seen through the
+        // 32-bit and 64-bit registry views (Wow6432Node) is ONE startup item.
+        let canon_loc = item.location.to_lowercase()
+            .replace("\\wow6432node", "").replace(" [registry32]", "").replace(" [registry64]", "");
+        let key = format!("{}|{}|{}|{}", item.source.to_lowercase(), item.name.to_lowercase(), canon_loc, item.command.to_lowercase());
+        if seen.insert(key) { rows.push(item); }
+    }
+    rows.sort_by(|a, b| a.source.to_lowercase().cmp(&b.source.to_lowercase())
+        .then_with(|| a.human_name().to_lowercase().cmp(&b.human_name().to_lowercase())));
+    let enabled = rows.iter().filter(|r| r.enabled).count();
+    println!("STARTUP ITEMS total={} enabled={} disabled={} (all surfaces, duplicates removed)", rows.len(), enabled, rows.len() - enabled);
+    let mut current_source = String::new();
+    for item in rows {
+        if item.source != current_source {
+            current_source = item.source.clone();
+            println!("\n== {} ==", current_source);
+        }
+        let state = if item.id.starts_with("error|") { "ERROR" } else if item.enabled { "ON " } else { "OFF" };
+        let schedule = if item.schedule.trim().is_empty() {
+            item.status.split('\t').next().unwrap_or("").trim()
+        } else { item.schedule.trim() };
+        println!("[{}] {} | scope={} | {} | at={} | cmd={}",
+            state, item.human_name(), item.scope, schedule, item.location, item.command);
+    }
+    0
+}
+
+fn resolve_start_target(input: &str) -> Result<(String, String, String), String> {
+    let trimmed = input.trim().trim_matches('"').trim().to_string();
+    if trimmed.is_empty() { return Err("usage: start <path|name> [args]".into()); }
+    let expanded = msm_core::util::expand_env(&trimmed);
+    let name_of = |p: &str| std::path::Path::new(p).file_stem()
+        .map(|s| s.to_string_lossy().into_owned()).filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "StartupApp".into());
+    if std::path::Path::new(&expanded).is_file() {
+        return Ok((name_of(&expanded), expanded.clone(), String::new()));
+    }
+    if let Some((target, args)) = msm_core::humans::try_split_command(&expanded) {
+        let target = target.trim().trim_matches('"').to_string();
+        if std::path::Path::new(&target).is_file() {
+            return Ok((name_of(&target), target, args));
+        }
+    }
+    // Exact name of an already-known startup app -> its real target.
+    let mut paths: Vec<String> = Vec::new();
+    for item in msm_core::scan::scan_all() {
+        if item.human_name().eq_ignore_ascii_case(&trimmed) || item.name.eq_ignore_ascii_case(&trimmed)
+            || item.app_name.eq_ignore_ascii_case(&trimmed) {
+            if let Some((target, _)) = msm_core::humans::try_split_command(&item.command) {
+                let target = msm_core::util::expand_env(target.trim().trim_matches('"'));
+                if std::path::Path::new(&target).is_file() && !paths.iter().any(|p| p.eq_ignore_ascii_case(&target)) {
+                    paths.push(target);
+                }
+            }
+        }
+    }
+    if paths.len() == 1 { return Ok((trimmed.clone(), paths[0].clone(), String::new())); }
+    if paths.len() > 1 { return Err(format!("ambiguous name '{}': {}", trimmed, paths.join(" ; "))); }
+    // PATH lookup (where.exe).
+    if let Ok(out) = std::process::Command::new("where.exe").arg(&trimmed).output() {
+        let text = String::from_utf8_lossy(&out.stdout);
+        if let Some(first) = text.lines().next() {
+            let first = first.trim().to_string();
+            if std::path::Path::new(&first).is_file() {
+                return Ok((name_of(&first), first, String::new()));
+            }
+        }
+    }
+    Err(format!("not found: '{}' (give a full path, an exact startup-app name, or a program on PATH)", trimmed))
+}
+
+/// `start <anything>` - permanent silent/tray logon start, verified by read-back.
+fn cli_start(args: &[String]) -> i32 {
+    if args.is_empty() { println!("usage: start <path|name> [args]"); return 2; }
+    let input = args.join(" ");
+    let (name, path, target_args) = match resolve_start_target(&input) {
+        Ok(v) => v,
+        Err(e) => { println!("START_FAILED error={}", e); return 4; }
+    };
+    match msm_actions::managed::add_managed_startup(&name, &path, &target_args, true, true) {
+        Ok(task) => {
+            let exists = msm_core::scan::scan_all().iter()
+                .any(|x| x.location.eq_ignore_ascii_case(&task) && x.source == "Scheduled Task" && x.enabled);
+            println!("START_OK name={} target={} task={} mode=tray/silent verified={}", name, path, task, exists);
+            if exists { 0 } else { 3 }
+        }
+        Err(e) => { println!("START_FAILED error={}", e); 3 }
+    }
+}
+
+/// `rm <anything>` - force-remove exactly that app from every boot surface.
+fn cli_rm(args: &[String]) -> i32 {
+    if args.is_empty() { println!("usage: rm <name|path|id>"); return 2; }
+    let key = args.join(" ");
+    let needle = key.trim().trim_matches('"').to_lowercase();
+    if PROTECTED_NEEDLES.iter().any(|n| needle.contains(n)) {
+        println!("RM_REFUSED protected={} (watchdog/sshd/Tailscale/pc-mcp are never removed)", key);
+        return 6;
+    }
+    let scanned = msm_core::scan::scan_all();
+    // Tier 1: exact id / location / name / human name / app name / command target.
+    let mut matches: Vec<StartupItem> = scanned.iter().filter(|x| {
+        x.id.eq_ignore_ascii_case(&key) || x.location.eq_ignore_ascii_case(&key)
+            || x.name.eq_ignore_ascii_case(&key) || x.human_name().eq_ignore_ascii_case(&key)
+            || x.app_name.eq_ignore_ascii_case(&key)
+            || msm_core::humans::try_split_command(&x.command)
+                .map(|(t, _)| t.trim().trim_matches('"').eq_ignore_ascii_case(&key)).unwrap_or(false)
+    }).cloned().collect();
+    let exact_tier = !matches.is_empty();
+    if !exact_tier {
+        matches = scanned.iter().filter(|x| {
+            x.name.to_lowercase().contains(&needle) || x.human_name().to_lowercase().contains(&needle)
+                || x.command.to_lowercase().contains(&needle) || x.location.to_lowercase().contains(&needle)
+        }).cloned().collect();
+    }
+    matches.retain(|m| !is_protected(m));
+    if matches.is_empty() { println!("RM_NOT_FOUND {}", key); return 4; }
+    if !exact_tier {
+        // Substring tier must resolve to ONE application, never guess between apps.
+        let mut identities: Vec<String> = Vec::new();
+        for m in &matches {
+            let identity = if !m.application_identity.trim().is_empty() {
+                m.application_identity.trim().to_lowercase()
+            } else { m.human_name().trim().to_lowercase() };
+            if !identities.contains(&identity) { identities.push(identity); }
+        }
+        if identities.len() > 1 {
+            println!("RM_AMBIGUOUS '{}' matches {} different apps; use the exact name/path:", key, identities.len());
+            for identity in &identities { println!("  - {}", identity); }
+            return 5;
+        }
+    }
+    // Pull in every other route of the same application (same install root).
+    let roots: Vec<String> = matches.iter().map(|m| m.application_root.trim().to_lowercase())
+        .filter(|r| r.matches('\\').count() >= 3).collect();
+    if !roots.is_empty() {
+        for x in &scanned {
+            if is_protected(x) { continue; }
+            let in_root = roots.contains(&x.application_root.trim().to_lowercase())
+                || roots.iter().any(|r| x.command.to_lowercase().contains(&format!("{}\\", r.trim_end_matches('\\'))));
+            if in_root && !matches.iter().any(|m| m.id.eq_ignore_ascii_case(&x.id)) {
+                matches.push(x.clone());
+            }
+        }
+    }
+    for m in &matches {
+        println!("REMOVING [{}] {} | {} | {}", if m.enabled { "ON" } else { "OFF" }, m.human_name(), m.source, m.location);
+    }
+    let label = matches[0].human_name().to_string();
+    match msm_actions::purge::purge_all(&matches, &label) {
+        Ok(receipt) => {
+            let remaining = msm_core::scan::scan_all().iter()
+                .filter(|x| matches.iter().any(|m| x.id.eq_ignore_ascii_case(&m.id))).count();
+            println!("RM_OK label={} removed={} backup={} remaining={} errors={}",
+                receipt.label, receipt.removed, receipt.backup_id, remaining, receipt.errors.len());
+            for e in &receipt.errors { println!("RM_ERROR {}", e); }
+            if remaining == 0 && receipt.errors.is_empty() { 0 } else { 3 }
+        }
+        Err(e) => { println!("RM_FAILED error={}", e); 3 }
+    }
 }

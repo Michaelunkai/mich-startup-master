@@ -15,20 +15,30 @@ $Root = Split-Path -Parent $PSScriptRoot
 $BuildDir = Join-Path $Root 'build'
 $StageDir = Join-Path $Root 'artifacts\stage-rust'
 $MarkerPath = Join-Path $Root 'artifacts\runtime-output\deployment-active.json'
-$Version = '3.0.0'
+$Version = (Select-String -Path (Join-Path $Root 'rust\Cargo.toml') -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
 
 function Write-Step([string]$Text) { Write-Host "==> $Text" -ForegroundColor Cyan }
 
 try {
   Write-Step 'Build (cargo release)'
-  $env:PATH = "C:\Users\Admin\.cargo\bin;$env:PATH"
+  # The MSVC Windows SDK (rc.exe) is no longer on disk here: fall back to the MinGW
+  # (windows-gnu) toolchain on F: when no SDK bin folder exists.
+  $Target = 'x86_64-pc-windows-msvc'
+  $kits = (Get-ItemProperty 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows Kits\Installed Roots' -ErrorAction SilentlyContinue).KitsRoot10
+  if ([string]::IsNullOrWhiteSpace($kits) -or -not (Test-Path -LiteralPath (Join-Path $kits 'bin'))) {
+    $Target = 'x86_64-pc-windows-gnu'
+    $env:PATH = "F:\backup\rust\native\mingw64\bin;F:\backup\rust\cargo\bin;$env:PATH"
+    if ([string]::IsNullOrWhiteSpace($env:CARGO_TARGET_DIR)) { $env:CARGO_TARGET_DIR = 'F:\backup\rust\target' }
+  } else {
+    $env:PATH = "C:\Users\Admin\.cargo\bin;$env:PATH"
+  }
   Push-Location (Join-Path $Root 'rust')
-  & cargo build --release --target x86_64-pc-windows-msvc -p msm-app
+  & cargo build --release --target $Target -p msm-app
   if ($LASTEXITCODE -ne 0) { throw "cargo build failed with $LASTEXITCODE" }
   Pop-Location
 
   $TargetDir = if (-not [string]::IsNullOrWhiteSpace($env:CARGO_TARGET_DIR)) { $env:CARGO_TARGET_DIR } else { 'F:\backup\rust\target' }
-  $BuiltExe = Join-Path $TargetDir 'x86_64-pc-windows-msvc\release\MichStartupMaster.exe'
+  $BuiltExe = Join-Path $TargetDir "$Target\release\MichStartupMaster.exe"
   if (-not (Test-Path -LiteralPath $BuiltExe -PathType Leaf)) { throw "Built exe not found: $BuiltExe" }
 
   Write-Step 'Stage'

@@ -57,6 +57,23 @@ fn protected_extension_reason(kind: &str) -> &'static str {
 pub fn extension_disable_surface(kind: Option<&str>, root_name: &str, sub_key: &str, value_name: &str, source: &str) -> bool {
     let key = sub_key.trim_matches('\\').to_lowercase();
     let value = value_name;
+    if kind.map(|k| eq_ci(k, "subkey-default")).unwrap_or(false) {
+        // Subkey registration (context menu, protocol handler, shell extension...): reversible via its default value.
+        let root_ok = ["HKEY_LOCAL_MACHINE", "HKLM", "HKEY_CURRENT_USER", "HKCU", "HKEY_USERS", "HKU"].iter().any(|r| root_name.eq_ignore_ascii_case(r));
+        return root_ok && value.is_empty() && !key.is_empty();
+    }
+    if value.is_empty() && !key.is_empty()
+        && (source == "Explorer Shell Extension" || source == "Internet Explorer Add-on")
+        && ["HKEY_LOCAL_MACHINE", "HKLM", "HKEY_CURRENT_USER", "HKCU", "HKEY_USERS", "HKU"].iter().any(|r| root_name.eq_ignore_ascii_case(r)) {
+        // COM registration whose class id lives in the key's default value: save it, clear it, restore it.
+        return true;
+    }
+    if kind.map(|k| eq_ci(k, "service-dependency")).unwrap_or(false) && value == "Start"
+        && key.starts_with(r"system\currentcontrolset\services\")
+        && (root_name.eq_ignore_ascii_case("HKEY_LOCAL_MACHINE") || root_name.eq_ignore_ascii_case("HKLM")) {
+        // Disable = set the service start type to Disabled (4); the exact old DWORD is saved and restored.
+        return true;
+    }
     if value.is_empty() || value.contains('#') || key.is_empty() {
         return false;
     }
@@ -67,6 +84,12 @@ pub fn extension_disable_surface(kind: Option<&str>, root_name: &str, sub_key: &
         return false;
     }
     let kind_ok = |k: &str| kind.map(|kind| eq_ci(kind, k)).unwrap_or(true);
+    // Single registry value kinds: Disable saves the exact data, removes only that value; Enable writes it back.
+    if let Some(k) = kind {
+        const VALUE_KINDS: [&str; 8] = ["print-provider", "known-dll", "network-provider", "print-monitor", "icon-service-library",
+            "security-provider", "terminal-server-startup", "winlogon-notify"];
+        if machine && VALUE_KINDS.iter().any(|v| eq_ci(k, v)) { return true; }
+    }
     if kind_ok("media-codec") && machine && source == "Media Codec"
         && key == r"software\microsoft\windows nt\currentversion\drivers32" {
         return true;
@@ -76,7 +99,7 @@ pub fn extension_disable_surface(kind: Option<&str>, root_name: &str, sub_key: &
         return true;
     }
     if source == "Internet Explorer Add-on" {
-        let sid = r"(?<sid>S-1-5-21-(?:\d+-){2,}\d+\\)?";
+        let sid = r"(?<sid>S-1-5-\d+(?:-\d+)*\\)?";
         let pattern = format!("^{}SOFTWARE\\\\(?:WOW6432Node\\\\)?Microsoft\\\\Internet Explorer\\\\(?<leaf>URLSearchHooks|Toolbar)$", sid);
         if let Ok(re) = regex::RegexBuilder::new(&pattern).case_insensitive(true).build() {
             if let Some(caps) = re.captures(&key) {
@@ -121,7 +144,8 @@ fn apply_extension_disable_capability(item: &mut StartupItem, kind: &str, root: 
     item.can_disable = true;
     item.mutation_capability = "TransactionalRegistryValue".into();
     item.mutation_reason = "Disabling removes only this one registry value after saving its exact data; Enable writes it back unchanged.".into();
-    item.requires_expert_confirmation = !current_user;
+    item.requires_expert_confirmation = false; // reversible: exact value saved; user asked for no refusals
+    let _ = current_user;
     const READ_ONLY_SUFFIX: &str = "; read-only route";
     if let Some(stripped) = item.status.strip_suffix(READ_ONLY_SUFFIX) {
         item.status = stripped.to_string();
@@ -139,8 +163,8 @@ pub fn add_subkey_default_values(items: &mut Vec<StartupItem>, root: RegRoot, vi
         if default.trim().is_empty() {
             continue;
         }
-        items.push(StartupItem {
-            id: ids::reg_id(scope, root_display(root), &child_path, &child_name, view_label),
+        let mut item = StartupItem {
+            id: ids::extension_id("subkey-default", root_display(root), &child_path, "", view_label),
             name: child_name.clone(),
             source: source.into(),
             scope: scope.into(),
@@ -152,8 +176,11 @@ pub fn add_subkey_default_values(items: &mut Vec<StartupItem>, root: RegRoot, vi
             registry_view: view_label.into(),
             mutation_capability: "ReadOnly".into(),
             mutation_reason: "This entry is a subkey registration; disabling requires removing the subkey which may affect system components".into(),
+            requires_expert_confirmation: true,
             ..StartupItem::new()
-        });
+        };
+        apply_extension_disable_capability(&mut item, "subkey-default", root, &child_path, "", scope, source, view_label);
+        items.push(item);
     }
 }
 
@@ -547,6 +574,60 @@ pub fn add_extended_autorun_sources(items: &mut Vec<StartupItem>) {
     add_print_monitor_entries(items);
     collect_logon_extension_points(items);
     add_media_codec_entries(items);
+    add_office_addins(items);
+    add_user_com_registrations(items);
+}
+
+/// Microsoft Office add-ins (Outlook/Word/Excel/...): loaded by the Office
+/// app at its startup; LoadBehavior bit 0/1 decides connect-at-startup.
+pub fn add_office_addins(items: &mut Vec<StartupItem>) {
+    const APPS: [&str; 10] = ["Outlook", "Word", "Excel", "PowerPoint", "Access", "Visio", "Project", "Publisher", "OneNote", "FrontPage"];
+    for (root, scope) in [(RegRoot::CurrentUser, "User"), (RegRoot::LocalMachine, "Machine")] {
+        for view in startup_registry_views() {
+            for app in APPS {
+                let parent_path = format!(r"SOFTWARE\Microsoft\Office\{}\Addins", app);
+                let Some(parent) = open_subkey(root, &parent_path, view) else { continue };
+                for child_name in parent.subkey_names() {
+                    let child_path = format!("{}\\{}", parent_path, child_name);
+                    let Some(child) = open_subkey(root, &child_path, view) else { continue };
+                    let get = |n: &str| child.value(n).map(|(_, v)| v.display()).unwrap_or_default();
+                    let manifest = get("Manifest");
+                    let friendly = get("FriendlyName");
+                    let load_behavior = get("LoadBehavior");
+                    let command = if !manifest.trim().is_empty() { manifest } else if !friendly.trim().is_empty() { friendly } else { child_name.clone() };
+                    let mut item = read_only_extension_item("office-addin", root, &child_path, "LoadBehavior", scope,
+                        "Office Add-in", &command,
+                        &format!("{} loads this add-in (LoadBehavior={})", app, load_behavior), view.label(), false);
+                    item.name = format!("{} add-in: {}", app, child_name);
+                    // LoadBehavior 0/1 = not connected at startup; 2/3/8/9/16 = loads.
+                    item.enabled = !matches!(load_behavior.trim(), "0" | "1" | "");
+                    items.push(item);
+                }
+            }
+        }
+    }
+}
+
+/// Per-user COM class registrations (HKCU\Software\Classes\CLSID\*\InProcServer32):
+/// the classic COM-hijack surface - a user registration silently overrides the
+/// machine one whenever any process creates that class.
+pub fn add_user_com_registrations(items: &mut Vec<StartupItem>) {
+    let parent_path = r"Software\Classes\CLSID";
+    let Some(parent) = open_subkey(RegRoot::CurrentUser, parent_path, RegView::Default) else { return };
+    for clsid in parent.subkey_names() {
+        let inproc_path = format!("{}\\{}\\InProcServer32", parent_path, clsid);
+        let Some(key) = open_subkey(RegRoot::CurrentUser, &inproc_path, RegView::Default) else { continue };
+        let dll = key.value("").map(|(_, v)| v.display()).unwrap_or_default();
+        if dll.trim().is_empty() { continue; }
+        let overrides_machine = open_subkey(RegRoot::LocalMachine,
+            &format!(r"SOFTWARE\Classes\CLSID\{}", clsid), RegView::Default).is_some();
+        let mut item = read_only_extension_item("user-com", RegRoot::CurrentUser, &inproc_path, "", "User",
+            "User COM Registration", &dll,
+            if overrides_machine { "Per-user COM registration OVERRIDES the machine class (hijack surface)" }
+            else { "Per-user COM class registration" }, "", false);
+        item.name = format!("COM {} {}", clsid, crate::humans::com_class_name(&clsid));
+        items.push(item);
+    }
 }
 
 /// Independent audit walk of the extended sources.
@@ -559,6 +640,8 @@ pub fn audit_extended_autorun_sources(raw: &mut Vec<StartupItem>) {
     add_print_monitor_entries(raw);
     collect_logon_extension_points(raw);
     add_media_codec_entries(raw);
+    add_office_addins(raw);
+    add_user_com_registrations(raw);
 }
 
 // ---- Winsock catalog ----
@@ -643,11 +726,11 @@ fn winsock_item(info: &WinsockProtocolInfo, catalog32: bool, provider_path: &str
         command: provider_path.to_string(),
         location: format!("{}\\Entry {} [{}]", winsock_catalog_label(catalog32), entry, provider),
         enabled: true,
-        can_disable: false,
-        status: format!("Winsock service provider; catalog entry={}; chainLength={}; read-only route", entry, info.protocol_chain.chain_length),
+        can_disable: true,
+        status: format!("Winsock service provider; catalog entry={}; chainLength={}; reversible snapshot route", entry, info.protocol_chain.chain_length),
         registry_view: if catalog32 { "Winsock32".into() } else { "Winsock64".into() },
-        mutation_capability: "ReadOnly".into(),
-        mutation_reason: "This Windows network provider is shown for complete inventory coverage; Startup Master will not guess at a potentially connection-breaking catalog rewrite.".into(),
+        mutation_capability: "ReversibleWinsockSnapshot".into(),
+        mutation_reason: "Disable removes this provider from the Winsock catalog after saving an exact snapshot; enable re-installs it exactly. Expert confirmation and a restart are required.".into(),
         requires_expert_confirmation: true,
         requires_reboot: true,
         ..StartupItem::new()
@@ -731,4 +814,96 @@ fn get_winsock_provider_path(provider_id: windows::core::GUID, catalog32: bool) 
         capacity = requested;
     }
     Err("Winsock provider path changed repeatedly while it was being queried".into())
+}
+
+// ---- Winsock provider disable / restore (API route: the catalog is renumbered by Windows itself, never edited by hand) ----
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn LoadLibraryW(name: *const u16) -> *mut core::ffi::c_void;
+    fn GetProcAddress(module: *mut core::ffi::c_void, name: *const u8) -> *mut core::ffi::c_void;
+}
+
+/// ws2_32 exports these, but the MinGW import library does not list them: bind at run time.
+fn ws2_proc(name: &str) -> Result<*mut core::ffi::c_void, String> {
+    let lib: Vec<u16> = "ws2_32.dll".encode_utf16().chain(std::iter::once(0)).collect();
+    let module = unsafe { LoadLibraryW(lib.as_ptr()) };
+    if module.is_null() { return Err("ws2_32.dll could not be loaded".into()); }
+    let cname: Vec<u8> = name.bytes().chain(std::iter::once(0)).collect();
+    let proc = unsafe { GetProcAddress(module, cname.as_ptr()) };
+    if proc.is_null() { return Err(format!("{} is not available on this Windows", name)); }
+    Ok(proc)
+}
+
+type DeInstallFn = unsafe extern "system" fn(*const windows::core::GUID, *mut i32) -> i32;
+type InstallFn = unsafe extern "system" fn(*const windows::core::GUID, *const u16, *const WinsockProtocolInfo, u32, *mut i32) -> i32;
+
+fn parse_guid_braced(text: &str) -> Option<windows::core::GUID> {
+    let t = text.trim().trim_start_matches('{').trim_end_matches('}');
+    let hex: String = t.chars().filter(|c| *c != '-').collect();
+    if hex.len() != 32 || !hex.chars().all(|c| c.is_ascii_hexdigit()) { return None; }
+    let d1 = u32::from_str_radix(&hex[0..8], 16).ok()?;
+    let d2 = u16::from_str_radix(&hex[8..12], 16).ok()?;
+    let d3 = u16::from_str_radix(&hex[12..16], 16).ok()?;
+    let mut d4 = [0u8; 8];
+    for i in 0..8 { d4[i] = u8::from_str_radix(&hex[16 + i * 2..18 + i * 2], 16).ok()?; }
+    Some(windows::core::GUID { data1: d1, data2: d2, data3: d3, data4: d4 })
+}
+
+/// Everything needed to put a Winsock provider back exactly: `catalog32 \t provider \t dll path \t entry count \t hex bytes`.
+pub fn winsock_snapshot(catalog32: bool, provider: &str) -> Result<String, String> {
+    let guid = parse_guid_braced(provider).ok_or("Malformed Winsock provider id")?;
+    let infos = enumerate_winsock_infos(catalog32)?;
+    let mine: Vec<&WinsockProtocolInfo> = infos.iter().filter(|i| i.provider_id == guid).collect();
+    if mine.is_empty() { return Err("Winsock provider is no longer in the catalog".into()); }
+    let path = get_winsock_provider_path(guid, catalog32)?;
+    let mut hex = String::new();
+    for info in &mine {
+        let bytes = unsafe { std::slice::from_raw_parts(*info as *const WinsockProtocolInfo as *const u8, std::mem::size_of::<WinsockProtocolInfo>()) };
+        for b in bytes { hex.push_str(&format!("{:02x}", b)); }
+    }
+    Ok(format!("{}\t{}\t{}\t{}\t{}", if catalog32 { 32 } else { 64 }, provider, path, mine.len(), hex))
+}
+
+pub fn winsock_present(catalog32: bool, provider: &str) -> bool {
+    let Some(guid) = parse_guid_braced(provider) else { return false };
+    enumerate_winsock_infos(catalog32).map(|v| v.iter().any(|i| i.provider_id == guid)).unwrap_or(false)
+}
+
+pub fn winsock_deinstall(catalog32: bool, provider: &str) -> Result<(), String> {
+    let guid = parse_guid_braced(provider).ok_or("Malformed Winsock provider id")?;
+    let mut error = 0i32;
+    let proc = ws2_proc(if catalog32 { "WSCDeinstallProvider32" } else { "WSCDeinstallProvider" })?;
+    let f: DeInstallFn = unsafe { std::mem::transmute(proc) };
+    let rc = unsafe { f(&guid, &mut error) };
+    if rc != 0 { return Err(format!("Windows refused to remove the Winsock provider (error {})", error)); }
+    Ok(())
+}
+
+/// Re-install from a `winsock_snapshot` string.
+pub fn winsock_reinstall(snapshot: &str) -> Result<(), String> {
+    let parts: Vec<&str> = snapshot.split('\t').collect();
+    if parts.len() < 5 { return Err("Stored Winsock provider record is incomplete".into()); }
+    let catalog32 = parts[0] == "32";
+    let guid = parse_guid_braced(parts[1]).ok_or("Stored Winsock provider id is invalid")?;
+    let count: usize = parts[3].parse().map_err(|_| "Stored Winsock entry count is invalid".to_string())?;
+    let size = std::mem::size_of::<WinsockProtocolInfo>();
+    let hex = parts[4].as_bytes();
+    if count == 0 || hex.len() != count * size * 2 { return Err("Stored Winsock provider data is damaged; nothing was changed".into()); }
+    let mut bytes = Vec::with_capacity(count * size);
+    for i in 0..count * size {
+        let s = std::str::from_utf8(&hex[i * 2..i * 2 + 2]).map_err(|_| "Stored Winsock data is damaged".to_string())?;
+        bytes.push(u8::from_str_radix(s, 16).map_err(|_| "Stored Winsock data is damaged".to_string())?);
+    }
+    let mut infos: Vec<WinsockProtocolInfo> = Vec::with_capacity(count);
+    for i in 0..count {
+        infos.push(unsafe { std::ptr::read_unaligned(bytes.as_ptr().add(i * size) as *const WinsockProtocolInfo) });
+    }
+    let wide: Vec<u16> = parts[2].encode_utf16().chain(std::iter::once(0)).collect();
+    let mut error = 0i32;
+    let proc = ws2_proc(if catalog32 { "WSCInstallProvider64_32" } else { "WSCInstallProvider" })?;
+    let f: InstallFn = unsafe { std::mem::transmute(proc) };
+    let rc = unsafe { f(&guid, wide.as_ptr(), infos.as_ptr(), count as u32, &mut error) };
+    if rc != 0 { return Err(format!("Windows refused to put the Winsock provider back (error {})", error)); }
+    Ok(())
 }

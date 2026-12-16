@@ -133,6 +133,7 @@ fn is_definite_tray_icon_class(cls: &str) -> bool {
     if cls.is_empty() {
         return false;
     }
+    if cls == "MichStartupMasterTrayWnd" { return true; }
     if cls.contains("SystemTrayIcon") { return true; }
     if cls.contains("TrayIcon") { return true; }
     if cls.contains("NotifyIcon") { return true; }
@@ -320,6 +321,23 @@ pub fn quiet_audit_rows() -> Vec<QuietAuditRow> {
             location: item.location.clone(),
             target, arguments,
         });
+    }
+    // The app's own hidden logon agent lives in the tray too: audit it as a tray app so the
+    // demand "starts every boot, hidden, from the tray with an icon" is checked, not skipped.
+    for item in crate::scan::scan_all().into_iter().filter(|i| i.enabled && i.is_managed && i.source == "Scheduled Task" && i.location.to_lowercase().ends_with("michstartupmasterapp")) {
+        // Only audit it while a separate resident agent is running; the auditing process itself has no tray icon.
+        let me = std::process::id();
+        let agent_running = crate::runtime::snapshot_processes(15000).iter()
+            .any(|p| p.process_id != me && p.command_line.to_lowercase().contains("--agent") && !p.command_line.to_lowercase().contains("--tray-run"));
+        if !agent_running { continue; }
+        if let Ok(exe) = std::env::current_exe() {
+            by_task.insert(item.location.clone(), QuietAuditRow {
+                name: "MichStartupMasterApp".to_string(),
+                location: item.location.clone(),
+                target: exe.to_string_lossy().to_string(),
+                arguments: "--agent".to_string(),
+            });
+        }
     }
     by_task.into_values().collect()
 }

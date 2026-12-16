@@ -53,7 +53,7 @@ pub fn verify_live_inventory() -> (bool, String) {
     rendered = apps_rows.len();
     aggregate_rows = apps_rows.iter().filter(|row| row.is_app_summary || row.routes.len() != 1).count();
     let app_expected: std::collections::HashSet<String> = scanned.iter()
-        .filter(|item| is_app_route(item) && !item.id.is_empty())
+        .filter(|item| is_app_route(item) && !is_denied(item) && !item.id.is_empty())
         .map(|item| item.id.to_lowercase()).collect();
     let mut covered: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut render_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
@@ -68,6 +68,12 @@ pub fn verify_live_inventory() -> (bool, String) {
     missing = app_expected.iter().filter(|id| !covered.contains(*id)).count();
     unexpected = covered.iter().filter(|id| !app_expected.contains(*id)).count();
     let uncovered_routes = missing;
+    if missing > 0 {
+        // Name the first uncovered routes so a failed live gate is diagnosable from its own output.
+        for item in scanned.iter().filter(|i| is_app_route(i) && !is_denied(i) && !i.id.is_empty() && !covered.contains(&i.id.to_lowercase())).take(12) {
+            eprintln!("[verify] uncovered: source={} name={} id={}", item.source, item.name, item.id.chars().take(90).collect::<String>());
+        }
+    }
     let live_export = build_startup_export_tsv(&scanned);
     let exported_rows = if live_export.is_empty() { 0 } else { live_export.split("\r\n").count().saturating_sub(1) };
     let export_errors = (!live_export.starts_with("Startup ID\tApplication\tRegistration name\tSource\tScope\tConfigured enabled")
@@ -142,14 +148,16 @@ pub fn verify_live_inventory() -> (bool, String) {
         }
     }
     // Enabled / Disabled views: exact expected↔rendered match with valid rows.
-    let enabled_expected = scanned.iter().filter(|i| i.enabled || i.state_text() == "Enabled" || i.state_text() == "Drifted").count();
+    // Hidden (purged/denied) routes never render in the Enabled/Disabled tabs; they are listed
+    // by the Hidden view instead, so they are not "expected" here.
+    let enabled_expected = scanned.iter().filter(|i| !is_denied(i) && (i.enabled || i.state_text() == "Enabled" || i.state_text() == "Drifted")).count();
     let t4 = std::time::Instant::now();
     let enabled_rows = build_visible_rows(&scanned, "Enabled", "");
     if timing { eprintln!("[verify] enabled-rows {:?}", t4.elapsed()); }
     let enabled_rendered = enabled_rows.len();
     let enabled_invalid = enabled_rows.iter().filter(|row| row.routes.is_empty()
         || row.routes.iter().any(|route| !(route.enabled || route.state_text() == "Enabled" || route.state_text() == "Drifted"))).count();
-    let disabled_expected = scanned.iter().filter(|i| !i.enabled || i.state_text() == "Disabled").count();
+    let disabled_expected = scanned.iter().filter(|i| !is_denied(i) && (!i.enabled || i.state_text() == "Disabled")).count();
     let t5 = std::time::Instant::now();
     let disabled_rows = build_visible_rows(&scanned, "Disabled", "");
     if timing { eprintln!("[verify] disabled-rows {:?}", t5.elapsed()); }
@@ -166,13 +174,13 @@ pub fn verify_live_inventory() -> (bool, String) {
         let covered_ids: std::collections::HashSet<String> = enabled_rows.iter()
             .flat_map(|row| row.routes.iter().filter(|r| !r.id.is_empty()).map(|r| r.id.to_lowercase()).collect::<Vec<_>>())
             .collect();
-        scanned.iter().filter(|i| (i.enabled || i.state_text() == "Enabled" || i.state_text() == "Drifted") && !i.id.is_empty() && !covered_ids.contains(&i.id.to_lowercase())).count()
+        scanned.iter().filter(|i| !is_denied(i) && (i.enabled || i.state_text() == "Enabled" || i.state_text() == "Drifted") && !i.id.is_empty() && !covered_ids.contains(&i.id.to_lowercase())).count()
     };
     let disabled_uncovered_routes = if disabled_expected == 0 { 0 } else {
         let covered_ids: std::collections::HashSet<String> = disabled_rows.iter()
             .flat_map(|row| row.routes.iter().filter(|r| !r.id.is_empty()).map(|r| r.id.to_lowercase()).collect::<Vec<_>>())
             .collect();
-        scanned.iter().filter(|i| (!i.enabled || i.state_text() == "Disabled") && !i.id.is_empty() && !covered_ids.contains(&i.id.to_lowercase())).count()
+        scanned.iter().filter(|i| !is_denied(i) && (!i.enabled || i.state_text() == "Disabled") && !i.id.is_empty() && !covered_ids.contains(&i.id.to_lowercase())).count()
     };
     // Apps findability by human name through the prebuilt probe groups.
     let mut apps_missing = 0usize;
@@ -263,7 +271,7 @@ pub fn ui_self_test() -> String {
         ($condition:expr) => {{
             checks += 1;
             if !$condition {
-                panic!("UI_SELF_TEST failed at {}", checks);
+                return format!("UI_SELF_TEST failed at check {}", checks);
             }
         }};
     }
@@ -326,5 +334,131 @@ pub fn ui_self_test() -> String {
     require!(export.contains("first\\nsecond"));
     require!(export.contains("01AB"));
     let _ = eq_ci("a", "A");
-    format!("UI_SELF_TEST passed checks={} passed={} rowsRender=true mirrorCollapse=true bulkFailsClosedOnOrphan=true exportEscapes=true scales=100,150,200 startInTrayInitialVisible=false capabilityAwareActions=true expertConfirmation=true externalAuthority=true multiActionFailClosed=true", checks, checks)
+    // Approval rows: honest subtitle, twin command, merge into the real app row, case-insensitive grouping.
+    let approval_only = StartupItem { id: "startupapproval|x".into(), name: "DWAgentMon".into(), source: "Startup Approval".into(), enabled: true,
+        command: "Windows did not expose the launch command for this enabled startup approval".into(), ..StartupItem::new() };
+    let sub = subtitle_command(&approval_only);
+    require!(sub.contains("no launch command exposed") && !sub.contains("approval:") && !sub.contains("truncated"));
+    require!(approval_only.human_name() == "DWAgentMon" && !approval_only.human_name().starts_with("approval:"));
+    let twin_src = StartupItem { source: "Registry Run".into(), name: "dwagentmon".into(), command: r"C:\DWagent.exe".into(), ..StartupItem::new() };
+    require!(msm_core::approvals::twin_command(&[twin_src], "DWAgentMon").as_deref() == Some(r"C:\DWagent.exe"));
+    let handy_task = StartupItem { id: r"task|\MichStartupMaster\handy".into(), name: r"\MichStartupMaster\handy".into(), app_name: "handy".into(), source: "Scheduled Task".into(),
+        command: r"C:\h\handy.exe".into(), location: r"\MichStartupMaster\handy".into(), enabled: true, ..StartupItem::new() };
+    let handy_stale = StartupItem { id: "startupapproval|a|b|c|SGFuZHk=".into(), name: "Handy".into(), source: "Startup Approval".into(), enabled: true, command: "Windows did not expose the launch command for this enabled startup approval".into(), ..StartupItem::new() };
+    let merged = build_visible_rows(&[handy_task.clone(), handy_stale], "Apps", "");
+    require!(merged.len() == 1 && merged[0].routes.len() == 2);
+    let case_a = StartupItem { application_identity: "App:Handy".into(), ..handy_task.clone() };
+    let case_b = StartupItem { id: "reg|User|h".into(), source: "Registry Run".into(), application_identity: "app:handy".into(), ..StartupItem::new() };
+    require!(build_visible_rows(&[case_a, case_b], "Apps", "").len() == 1);
+    // Tooltip: bounded with an ellipsis for huge commands, carries the full schedule text.
+    let long_item = StartupItem { id: "reg|User|long".into(), name: "Long".into(), source: "Registry Run".into(), enabled: true, command: r"C:\x.exe ".to_string() + &"a".repeat(6000), ..StartupItem::new() };
+    let long_rows = build_visible_rows(&[long_item], "All", "");
+    let tip = row_tooltip(&long_rows[0]);
+    require!(tip.chars().count() < 2600 && tip.contains('\u{2026}'));
+    let sched_item = StartupItem { id: r"task|\MichStartupMaster\once".into(), name: "once".into(), source: "Scheduled Task".into(), enabled: true, command: r"C:\y.exe".into(), schedule: "Once 19 Nov 2026 19:00".into(), ..StartupItem::new() };
+    let sched_rows = build_visible_rows(&[sched_item], "All", "");
+    require!(row_tooltip(&sched_rows[0]).contains("Once 19 Nov 2026 19:00"));
+    // Copy details text is the sanitized tooltip: payload decoded, no long base64 run.
+    let wrapped_item = StartupItem { id: "reg|User|w".into(), name: "Wrapped".into(), source: "Registry Run".into(), enabled: true, command: r"C:\x.exe --tray-run RjpcYmFja3VwXHdpbmRvd3NhcHBzXGluc3RhbGxlZFxoYW5keVxoYW5keS5leGUK".into(), ..StartupItem::new() };
+    let wrapped_tip = row_tooltip(&build_visible_rows(&[wrapped_item], "All", "")[0]);
+    require!(!wrapped_tip.contains("RjpcYm") && wrapped_tip.contains("handy.exe"));
+    // Rapid double toggle yields one action; the gate reopens after finish.
+    let mut gate = ActionGate::default();
+    require!(gate.try_begin() && !gate.try_begin() && gate.busy());
+    gate.finish();
+    require!(!gate.busy() && gate.try_begin());
+    // Failure message expires: held inside 10 s, released after.
+    require!(error_hold_active(5.0, 5.0 + ERROR_HOLD_SECONDS) && !error_hold_active(16.0, 5.0 + ERROR_HOLD_SECONDS));
+    // Failure text names the exact stage and route instead of generic text.
+    let stale = StartupItem { id: "staleapproval|a|b|c|d".into(), ..StartupItem::new() };
+    let stale_error = msm_actions::enable_core(&stale).unwrap_err();
+    require!(stale_error.contains("stage StartupApproved metadata"));
+    require!(msm_actions::failure_stage(&task) == "scheduled task");
+    require!(msm_actions::disable_core(&stale).is_ok());
+    // Search: name, command, source all match (case-insensitive); a miss returns nothing.
+    let s1 = StartupItem { id: "reg|User|s1".into(), name: "Zebra Sync".into(), source: "Registry Run".into(), enabled: true,
+        command: r"C:\Tools\quokka.exe --go".into(), ..StartupItem::new() };
+    let s2 = StartupItem { id: r"task|\s2".into(), name: "Other".into(), source: "Scheduled Task".into(), enabled: false,
+        command: r"C:\Tools\other.exe".into(), location: r"\s2".into(), ..StartupItem::new() };
+    let pool = [s1.clone(), s2.clone()];
+    require!(build_visible_rows(&pool, "All", "zebra").len() == 1);
+    require!(build_visible_rows(&pool, "All", "QUOKKA").len() == 1);
+    require!(build_visible_rows(&pool, "All", "scheduled task").len() == 1);
+    require!(build_visible_rows(&pool, "All", "no-such-text-xyz").is_empty());
+    // Impact classification table: label follows the rule, rule order is Critical > Review > System > Normal.
+    let mk = |source: &str, scope: &str, command: &str| StartupItem { id: format!("reg|{}|{}", scope, command), name: "Fx".into(),
+        source: source.into(), scope: scope.into(), command: command.into(), enabled: true, ..StartupItem::new() };
+    require!(mk("Registry Run", "User", r"C:\App\a.exe").risk_label() == "Normal");
+    require!(mk("Registry Run", "Machine", r"C:\App\a.exe").risk_label() == "System");
+    require!(mk("Registry Run", "User", "powershell.exe -File x.ps1").risk_label() == "Review");
+    require!(mk("Registry Run", "Machine", "cmd.exe /c start a").risk_label() == "Review");
+    require!(mk("System Driver", "Machine", r"C:\d.sys").risk_label() == "High impact");
+    // Add dialog validation: empty and missing executables are rejected with a message, an existing file passes.
+    require!(validate_add_program("   ").unwrap_err().starts_with("Enter the full path"));
+    require!(validate_add_program(r"C:\definitely\missing\nothing.exe").unwrap_err().starts_with("Not found: C:\\definitely"));
+    require!(validate_add_program(r#""C:\Windows\System32\notepad.exe""#).is_ok());
+    // Decoded approval text: an approval row found by the decoded name, not the base64 id.
+    let approval_row = StartupItem { id: "startupapproval|a|b|c|SGFuZHk=".into(), name: "Handy".into(), source: "Startup Approval".into(), enabled: true,
+        command: "Windows did not expose the launch command for this enabled startup approval".into(), ..StartupItem::new() };
+    require!(build_visible_rows(&[approval_row.clone()], "All", "handy").len() == 1);
+    require!(build_visible_rows(&[approval_row], "All", "SGFuZHk").is_empty());
+    // Filter counts: Enabled + Disabled rows equal the All total for non-drifted fixtures.
+    let all_rows = build_visible_rows(&pool, "All", "").len();
+    let on_rows = build_visible_rows(&pool, "Enabled", "").len();
+    let off_rows = build_visible_rows(&pool, "Disabled", "").len();
+    require!(all_rows == 2 && on_rows + off_rows == all_rows);
+    // Bulk confirm text: counts and the expert warning are exact; small ordinary actions run without a dialog.
+    let bulk_item = |n: usize, expert: bool| StartupItem { id: format!("reg|User|b{}", n), name: "BulkApp".into(), source: "Registry Run".into(), enabled: true,
+        command: format!(r"C:\Bulk\app{}.exe", n), application_identity: "app:bulk".into(), requires_expert_confirmation: expert, ..StartupItem::new() };
+    let bulk_many: Vec<StartupItem> = (0..6).map(|n| bulk_item(n, n == 0)).collect();
+    let bulk_rows = build_visible_rows(&bulk_many, "Apps", "");
+    require!(bulk_rows.len() == 1 && bulk_rows[0].routes.len() == 6);
+    let confirm = bulk_confirm_text(&bulk_rows[0], false).unwrap_or_default();
+    require!(confirm.starts_with("Disable 6 startup entries for BulkApp?") && confirm.contains("1 of them is expert-level") && confirm.contains("undo"));
+    require!(bulk_confirm_text(&bulk_rows[0], true).is_none());
+    let bulk_small: Vec<StartupItem> = (0..2).map(|n| bulk_item(n, false)).collect();
+    require!(bulk_confirm_text(&build_visible_rows(&bulk_small, "Apps", "")[0], false).is_none());
+    // Box 1: status bar returns to live after a failed action (hold expires, scan done); never sticks on scanning.
+    require!(status_state(false, false, false) == "live");
+    require!(status_state(true, false, false) == "scanning");
+    require!(status_state(true, false, true) == "error");
+    require!(status_state(false, true, false) == "working");
+    require!(status_state(false, false, false) == "live");
+    // Box 2: after a failed disable the rescan reports the real state; toggle follows it.
+    let toggled = StartupItem { id: "reg|User|t".into(), name: "Toggled".into(), source: "Registry Run".into(), enabled: true,
+        command: r"C:\T\t.exe".into(), can_disable: true, ..StartupItem::new() };
+    require!(build_visible_rows(&[toggled.clone()], "Enabled", "")[0].effective_enabled());
+    let mut really_off = toggled.clone();
+    really_off.enabled = false;
+    require!(build_visible_rows(&[really_off.clone()], "Enabled", "").is_empty());
+    require!(!build_visible_rows(&[really_off], "Disabled", "")[0].effective_enabled());
+    // Box 4: chip counts, row totals and footer come from one source.
+    let counted = [toggled.clone(), StartupItem { id: "reg|User|u".into(), name: "U".into(), enabled: false, command: r"C:\U\u.exe".into(), ..StartupItem::new() }];
+    let counts = filter_counts(&counted, 3);
+    require!(counts.all == 2 && counts.on == 1 && counts.off == 1 && counts.hidden == 3 && counts.on + counts.off == counts.all);
+    require!(footer_counts_text(&counts).contains("2 entries") && footer_counts_text(&counts).contains("1 on") && footer_counts_text(&counts).contains("3 hidden"));
+    require!(build_visible_rows(&counted, "Enabled", "").len() == counts.on && build_visible_rows(&counted, "Disabled", "").len() == counts.off);
+    // Box 5/12: columns never overlap at 900 px, nor at scaled logical widths (physical / 1.5, / 2.0).
+    for width in [900.0f32, 1000.0, 1100.0, 1280.0, 1920.0, 2560.0, 1920.0 / 1.5, 3840.0 / 2.0, 3840.0 / 1.5] {
+        let layout = column_layout(width, 24.0, 38.0);
+        require!(layout.schedule_x + layout.chip_max <= layout.source_x);
+        require!(layout.source_right - layout.source_x >= 100.0);
+        require!(layout.source_right < layout.toggle_x && layout.toggle_x + 38.0 <= width - 24.0 + 0.01);
+    }
+    // Box 6: authority routes explain why they are blocked.
+    let governed = StartupItem { external_authority: "Windows packaged startup policy".into(), mutation_reason: "Group Policy".into(), ..StartupItem::new() };
+    let tip = authority_tooltip(&governed).unwrap_or_default();
+    require!(tip.contains("Windows packaged startup policy") && tip.contains("cannot change") && tip.contains("Group Policy"));
+    require!(authority_tooltip(&StartupItem { external_authority: "  ".into(), ..StartupItem::new() }).is_none());
+    // Box 7: an injected scan panic becomes one status message, repeatedly, and scans keep working.
+    let previous_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let first: Result<u32, String> = run_guarded_scan(|| -> u32 { panic!("injected") });
+    let second: Result<u32, String> = run_guarded_scan(|| -> u32 { panic!("injected") });
+    std::panic::set_hook(previous_hook);
+    require!(first.as_ref().err().map(|m| m.starts_with("Scan failed unexpectedly")).unwrap_or(false) && second.is_err());
+    require!(run_guarded_scan(|| 7u32) == Ok(7));
+    // Box 3: the own icon of an application is extracted and is not the generic default icon.
+    match crate::appicon::run() { Ok(n) => checks += n, Err(e) => return format!("UI_SELF_TEST failed: {}", e) }
+    format!("UI_SELF_TEST passed checks={} passed={} rowsRender=true mirrorCollapse=true bulkFailsClosedOnOrphan=true exportEscapes=true scales=100,150,200 startInTrayInitialVisible=false capabilityAwareActions=true expertConfirmation=true externalAuthority=true trayOwnIcon=true statusLive=true refreshReverts=true countsConsistent=true layoutNoOverlap=true authorityTooltip=true scanPanicGuard=true multiActionFailClosed=true", checks, checks)
 }

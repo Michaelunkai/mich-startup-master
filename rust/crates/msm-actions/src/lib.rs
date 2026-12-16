@@ -1,6 +1,7 @@
 //! Mutations: one-click enable/disable for every route type, bulk transactions,
 //! managed startup lifecycle, agent registration, boot reconciliation.
 
+pub mod audit;
 pub mod mutation;
 pub mod managed;
 pub mod agent;

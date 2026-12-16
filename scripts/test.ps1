@@ -8,6 +8,13 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2.0
 
+# A stale machine-wide LIB (pointing at an uninstalled Visual Studio) makes csc treat the missing
+# search path as an error inside Add-Type. Drop dead entries for this process only; the machine
+# environment is never touched.
+if (-not [string]::IsNullOrWhiteSpace($env:LIB)) {
+  $env:LIB = (($env:LIB -split ';' | Where-Object { $_ -and (Test-Path -LiteralPath $_) }) -join ';')
+}
+
 $Root = Split-Path -Path $PSScriptRoot -Parent
 $App = if ([string]::IsNullOrWhiteSpace($TestAppPath)) {
   Join-Path $Root 'build\MichStartupMaster.exe'

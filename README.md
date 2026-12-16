@@ -7,6 +7,20 @@ Mich Startup Master is a native Windows 11 control center for seeing and managin
 
 The default view is **All routes**: every discovered Windows startup registration is visible immediately, exactly once per registration. Opening the dashboard from its tray icon or using **Clear filters** also resets to that complete route-level view and clears stale search/drill-down state. **Apps** is an optional summary view; it groups exact routes by a proven installed-product path owner or the real executable behind a launcher, includes app-owned automatic services such as Logitech G HUB's updater, and can enable or disable every matching route for one app in a single rollback-safe transaction. Display-name similarity is never treated as ownership evidence.
 
+## What changed in 2.10.2
+
+- Force-disable: registry Run, task, startup-folder, service and Active Setup disables now verify the physical result and roll back on failure; Run values, tasks and folder items are also guarded so boot reconciliation re-disables them if re-created.
+
+## What changed in 3.2.0
+- Simple CLI verbs on the exe: `starts` lists EVERY startup registration on every surface (grouped, enabled/disabled, location, command, duplicates removed incl. 32/64-bit registry views); `start <path|name> [args]` adds a permanent silent/tray logon start, verified by read-back; `rm <name|path|id>` force-removes exactly that app from boot, Task Scheduler and leftovers (precise match, refuses ambiguity and protected watchdog/sshd/Tailscale/pc-mcp entries, backed up and restorable).
+- New scan surfaces: Microsoft Office add-ins (all Office apps, HKCU+HKLM, both registry views, LoadBehavior state) and per-user COM class registrations (HKCU CLSID InProcServer32, the COM-hijack surface, flagging overrides of machine classes).
+- `--set-enabled` now retries one fresh rescan before declaring failure, so a lagging Task COM/registry view no longer reports a successful toggle as failed.
+
+## What changed in 3.1.2
+- The row hover and the entry line now show the real program behind a Quiet (tray) launcher instead of the raw `--tray-run <base64>` payload (for example handy shows `F:\backup\windowsapps\installed\handy\handy.exe`), and the hover lists the full schedule that the chip clips.
+- Failure messages stay on screen for 20 seconds (the follow-up refresh used to replace them at once) and the full text, including the `Cause:` part, is one hover away on the status bar.
+- `scripts/build-rust.ps1` falls back to the windows-gnu (MinGW) toolchain when the Windows SDK is not installed; `scripts/test.ps1` ignores dead `LIB` entries so the safe suite runs without the removed Visual Studio Build Tools.
+
 ## What changed in 3.1.1
 - Fixed packaged (Store/MSIX) startup tasks such as WhatsApp: the package family name lost its underscore (`Name_PublisherId`), so the app read and wrote a non-existent AppModel State key. Those apps showed as enabled while Windows had them disabled, and Disable failed with an error. State now reads/writes the real key Windows Settings uses.
 - Duplicate-name rows no longer show internal identities such as `approval:startupapproval|VXNlcg==...`; they show the source and the registry/file name instead.

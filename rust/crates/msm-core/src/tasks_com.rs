@@ -145,8 +145,73 @@ pub fn try_read_task_xml(location: &str) -> Option<String> {
     result.ok()
 }
 
+static WALK_HELPER: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// Task Scheduler COM `get_Item` leaks ~0.15 MB per walk inside the process (measured with the
+/// leakloop harness: the leak survives thread reuse, a cached service and `_NewEnum`). The host
+/// registers its own exe here so every walk runs in a short-lived `--task-walk` child instead.
+pub fn set_task_walk_helper(exe: std::path::PathBuf) {
+    let _ = WALK_HELPER.set(exe);
+}
+
+/// Child side of the out-of-process walk: print the rows as JSON on stdout.
+pub fn run_task_walk_helper() -> i32 {
+    let mut rows: Vec<StartupItem> = Vec::new();
+    enumerate_scheduled_tasks_com_in_process(&mut rows);
+    match serde_json::to_string(&rows) {
+        Ok(json) => { use std::io::Write; let mut out = std::io::stdout().lock(); let _ = out.write_all(json.as_bytes()); let _ = out.flush(); 0 }
+        Err(_) => 1,
+    }
+}
+
+fn walk_out_of_process(exe: &std::path::Path) -> Result<Vec<StartupItem>, String> {
+    use std::io::Read;
+    use std::os::windows::process::CommandExt;
+    let mut child = std::process::Command::new(exe)
+        .arg("--task-walk")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+        .spawn()
+        .map_err(|e| format!("task walk helper spawn failed: {}", e))?;
+    let mut stdout = child.stdout.take().ok_or("task walk helper has no stdout")?;
+    let reader = std::thread::spawn(move || { let mut text = String::new(); let _ = stdout.read_to_string(&mut text); text });
+    let started = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let text = reader.join().map_err(|_| "task walk reader panicked".to_string())?;
+                if !status.success() { return Err(format!("task walk helper exited with {}", status)); }
+                return serde_json::from_str::<Vec<StartupItem>>(&text).map_err(|e| format!("task walk helper output unreadable: {}", e));
+            }
+            Ok(None) => {
+                if started.elapsed() > std::time::Duration::from_secs(120) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("task walk helper timed out".into());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(e) => return Err(format!("task walk helper wait failed: {}", e)),
+        }
+    }
+}
+
 /// C# `EnumerateScheduledTasksCom` — the primary Task Scheduler COM walk.
 pub fn enumerate_scheduled_tasks_com(rows: &mut Vec<StartupItem>) {
+    if let Some(exe) = WALK_HELPER.get() {
+        if let Ok(mut items) = walk_out_of_process(exe) {
+            rows.append(&mut items);
+            return;
+        }
+    }
+    enumerate_scheduled_tasks_com_in_process(rows);
+}
+
+pub fn enumerate_scheduled_tasks_com_in_process_pub(rows: &mut Vec<StartupItem>) { enumerate_scheduled_tasks_com_in_process(rows) }
+
+fn enumerate_scheduled_tasks_com_in_process(rows: &mut Vec<StartupItem>) {
     let result = with_task_com(move || unsafe {
         let service = connect_task_service()?;
         let root = service.GetFolder(&windows::core::BSTR::from("\\"))
@@ -211,7 +276,7 @@ unsafe fn enumerate_task_folder_com_inner(folder: &windows::Win32::System::TaskS
                 continue;
             }
         };
-        match read_scheduled_task_com(&task, &format!("{}\\#{}", folder_path, i), rows) {
+        match read_scheduled_task_com(&task,&format!("{}\\#{}", folder_path, i), rows) {
             Ok(Some(snapshot)) => { try_append_scheduled_task_snapshot(rows, seen, &snapshot); }
             Ok(None) => {}
             Err((stage, message)) => {

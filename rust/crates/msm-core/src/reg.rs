@@ -500,16 +500,14 @@ pub fn write_registry_value_state_exact(root: RegRoot, sub_key: &str, value_name
     if desired_after.exists {
         let kind = desired_after.kind();
         let value = desired_after.decode().ok_or_else(|| "Stored registry value kind is invalid".to_string())?;
-        let key = open_subkey_write(root, sub_key, view)
-            .ok_or_else(|| format!("Registry startup key is missing or not writable: {}", sub_key))?;
-        if !key.set_value(value_name, kind, &value) {
-            return Err("Registry startup value write failed".into());
+        match open_subkey_write(root, sub_key, view) {
+            Some(key) => { if !key.set_value(value_name, kind, &value) { return Err("Registry startup value write failed".into()); } }
+            None => trusted_installer_write(root, sub_key, value_name, view, Some((kind, &value)))?,
         }
     } else {
-        let key = open_subkey_write(root, sub_key, view)
-            .ok_or_else(|| format!("Registry startup key is missing or not writable: {}", sub_key))?;
-        if !key.delete_value(value_name) {
-            return Err("Registry startup value delete failed".into());
+        match open_subkey_write(root, sub_key, view) {
+            Some(key) => { if !key.delete_value(value_name) { return Err("Registry startup value delete failed".into()); } }
+            None => trusted_installer_write(root, sub_key, value_name, view, None)?,
         }
     }
     let verified = read_registry_value_state(root, sub_key, value_name, view);
@@ -522,9 +520,18 @@ pub fn write_registry_value_state_exact(root: RegRoot, sub_key: &str, value_name
 /// C# `CanOpenRegistryValueForWrite` — write preflight with an exact value check.
 pub fn can_open_registry_value_for_write(root: RegRoot, sub_key: &str, value_name: &str, view: RegView) -> (bool, String) {
     let key = match open_subkey_write(root, sub_key, view) {
-        None => return (false, "registry key is missing or not writable".into()),
+        None => {
+            // Keys owned by TrustedInstaller are writable through the TrustedInstaller service route.
+            // The value may be absent (a disabled twin waiting to be restored): a readable key is enough.
+            let readable = matches!(root, RegRoot::LocalMachine) && open_subkey(root, sub_key, view).is_some();
+            return if readable { (true, String::new()) } else { (false, "registry key is missing or not writable".into()) };
+        }
         Some(key) => key,
     };
+    if value_name.is_empty() {
+        // Subkey registration: the default value may be cleared (disabled twin); an openable key is enough to restore it.
+        return (true, String::new());
+    }
     if !key.value_names().iter().any(|name| name.eq_ignore_ascii_case(value_name)) {
         return (false, "registry value is missing".into());
     }
@@ -555,4 +562,54 @@ pub fn root_from_name(root_name: &str) -> Option<RegRoot> {
 #[allow(dead_code)]
 fn _unb64_hint(s: &str) -> String {
     crate::util::unb64(s)
+}
+
+
+static TI_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// HKLM keys owned by TrustedInstaller (KnownDLLs, providers...) deny writes to Administrators and SYSTEM.
+/// The one reversible route: briefly point the on-demand TrustedInstaller service at `reg.exe`, start it, restore it.
+fn trusted_installer_write(root: RegRoot, sub_key: &str, value_name: &str, view: RegView,
+                           set: Option<(RegKind, &RegValue)>) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    if !matches!(root, RegRoot::LocalMachine) { return Err(format!("Registry startup key is missing or not writable: {}", sub_key)); }
+    let _guard = TI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let vflag = match view { RegView::Registry32 => " /reg:32", RegView::Registry64 => " /reg:64", RegView::Default => "" };
+    let full = format!("HKLM\\{}", sub_key.trim_matches('\\'));
+    let cmd = match set {
+        None => format!("reg delete \"{}\" /v \"{}\" /f{}", full, value_name, vflag),
+        Some((kind, value)) => {
+            let (t, data) = match (kind, value) {
+                (RegKind::String, RegValue::Str(s)) => ("REG_SZ", s.clone()),
+                (RegKind::ExpandString, RegValue::Str(s)) => ("REG_EXPAND_SZ", s.clone()),
+                (RegKind::DWord, RegValue::DWord(v)) => ("REG_DWORD", v.to_string()),
+                _ => return Err("This registry value type cannot be written through the TrustedInstaller route".into()),
+            };
+            if data.contains('"') { return Err("Registry value contains a quote; refusing the TrustedInstaller route".into()); }
+            format!("reg add \"{}\" /v \"{}\" /t {} /d \"{}\" /f{}", full, value_name, t, data, vflag)
+        }
+    };
+    let sc = |args: &[&str]| -> String {
+        std::process::Command::new("sc.exe").args(args).creation_flags(0x0800_0000).output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default()
+    };
+    let original = r"C:\WINDOWS\servicing\TrustedInstaller.exe";
+    let wait_stopped = || {
+        for _ in 0..40 {
+            if sc(&["query", "TrustedInstaller"]).contains("STOPPED") { return; }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+    };
+    sc(&["stop", "TrustedInstaller"]);
+    wait_stopped();
+    let bin = format!("cmd.exe /c {}", cmd);
+    let cfg = sc(&["config", "TrustedInstaller", "binPath=", &bin]);
+    if !cfg.contains("SUCCESS") { return Err("Could not prepare the TrustedInstaller service".into()); }
+    sc(&["start", "TrustedInstaller"]); // fails with 1053 by design after cmd.exe ran
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    sc(&["stop", "TrustedInstaller"]);
+    wait_stopped();
+    let back = sc(&["config", "TrustedInstaller", "binPath=", original]);
+    if !back.contains("SUCCESS") { return Err("TrustedInstaller service path could not be restored".into()); }
+    Ok(())
 }
