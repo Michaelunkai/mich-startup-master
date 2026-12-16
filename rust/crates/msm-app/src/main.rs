@@ -143,8 +143,16 @@ fn print_help() {
 
 SIMPLE COMMANDS:
   starts                   List EVERY startup registration (all surfaces, no duplicates)
-  start <path|name> [args] Add to Windows boot permanently, silent/tray when possible
-  rm <name|path|id>        Force-remove that app from boot + Task Scheduler + leftovers
+  start <t1> [t2 ...]      Add MANY targets to Windows boot permanently, silent/tray
+                           when possible. Targets: space-separated, comma-separated
+                           (start a,b,c), quote names with spaces: start "My App" Steam
+                           Single target with its own args still works:
+                           start <path> --flag /flag  (args starting with - or /)
+  rm <t1> [t2 ...]         Force-remove MANY apps from boot + Task Scheduler + leftovers.
+                           Space- or comma-separated (rm a,b,c); quote names with
+                           spaces. Each target is processed independently; ambiguous
+                           or protected targets are refused, the rest still run.
+                           A summary line prints removed/refused/not-found counts.
 
 INVENTORY & QUERY:
   --list                   List all startup items as JSON
@@ -1274,14 +1282,28 @@ fn resolve_start_target(input: &str) -> Result<(String, String, String), String>
     Err(format!("not found: '{}' (give a full path, an exact startup-app name, or a program on PATH)", trimmed))
 }
 
-/// `start <anything>` - permanent silent/tray logon start, verified by read-back.
-fn cli_start(args: &[String]) -> i32 {
-    if args.is_empty() { println!("usage: start <path|name> [args]"); return 2; }
-    let input = args.join(" ");
-    let (name, path, target_args) = match resolve_start_target(&input) {
+/// Split CLI targets: space-separated args and/or comma-separated lists.
+/// Quoted names with spaces arrive as one arg and stay intact.
+fn split_targets(args: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for arg in args {
+        for part in arg.split(',') {
+            let t = part.trim().trim_matches('"').trim().to_string();
+            if !t.is_empty() { out.push(t); }
+        }
+    }
+    out
+}
+
+fn cli_start_one(input: &str, extra_args: &str) -> i32 {
+    let (name, path, mut target_args) = match resolve_start_target(input) {
         Ok(v) => v,
-        Err(e) => { println!("START_FAILED error={}", e); return 4; }
+        Err(e) => { println!("START_FAILED target={} error={}", input, e); return 4; }
     };
+    if !extra_args.trim().is_empty() {
+        if !target_args.trim().is_empty() { target_args.push(' '); }
+        target_args.push_str(extra_args.trim());
+    }
     match msm_actions::managed::add_managed_startup(&name, &path, &target_args, true, true) {
         Ok(task) => {
             let exists = msm_core::scan::scan_all().iter()
@@ -1289,15 +1311,44 @@ fn cli_start(args: &[String]) -> i32 {
             println!("START_OK name={} target={} task={} mode=tray/silent verified={}", name, path, task, exists);
             if exists { 0 } else { 3 }
         }
-        Err(e) => { println!("START_FAILED error={}", e); 3 }
+        Err(e) => { println!("START_FAILED target={} error={}", input, e); 3 }
     }
 }
 
+/// `start <t1> [t2 ...]` - permanent silent/tray logon start for MANY targets,
+/// each verified by read-back. Backward compatible: `start <path> [args]`
+/// where args start with - or / is one target with its own arguments; an
+/// unquoted multi-word name/path that resolves as one target stays one target.
+fn cli_start(args: &[String]) -> i32 {
+    if args.is_empty() { println!("usage: start <path|name> [more targets...] (comma-separated ok, quote names with spaces)"); return 2; }
+    let has_comma = args.iter().any(|a| a.contains(','));
+    if !has_comma && args.len() > 1 && args[1..].iter().all(|a| a.starts_with('-') || a.starts_with('/')) {
+        return cli_start_one(&args[0], &args[1..].join(" "));
+    }
+    if !has_comma && args.len() > 1 && !args.iter().all(|a| std::path::Path::new(a.trim_matches('"')).is_file()) {
+        // One unquoted target with spaces/args wins if it resolves as one.
+        // (All-existing-paths is always many targets, never path+args.)
+        let joined = args.join(" ");
+        if resolve_start_target(&joined).is_ok() {
+            return cli_start_one(&joined, "");
+        }
+    }
+    let targets = split_targets(args);
+    if targets.len() == 1 { return cli_start_one(&targets[0], ""); }
+    let (mut added, mut failed) = (0usize, 0usize);
+    let mut first_err = 0i32;
+    for t in &targets {
+        let code = cli_start_one(t, "");
+        if code == 0 { added += 1; } else { failed += 1; if first_err == 0 { first_err = code; } }
+    }
+    println!("START_SUMMARY targets={} added={} failed={}", targets.len(), added, failed);
+    if failed == 0 { 0 } else { first_err }
+}
+
 /// `rm <anything>` - force-remove exactly that app from every boot surface.
-fn cli_rm(args: &[String]) -> i32 {
-    if args.is_empty() { println!("usage: rm <name|path|id>"); return 2; }
-    let key = args.join(" ");
-    let needle = key.trim().trim_matches('"').to_lowercase();
+fn cli_rm_one(key: &str) -> i32 {
+    let key = key.trim().trim_matches('"').to_string();
+    let needle = key.to_lowercase();
     if PROTECTED_NEEDLES.iter().any(|n| needle.contains(n)) {
         println!("RM_REFUSED protected={} (watchdog/sshd/Tailscale/pc-mcp are never removed)", key);
         return 6;
@@ -1363,4 +1414,29 @@ fn cli_rm(args: &[String]) -> i32 {
         }
         Err(e) => { println!("RM_FAILED error={}", e); 3 }
     }
+}
+
+/// `rm <t1> [t2 ...]` - force-remove MANY apps in one invocation. Each target
+/// runs the exact same precise-match / ambiguity-refusal / protected-refusal
+/// logic independently; one refusal never stops the others.
+fn cli_rm(args: &[String]) -> i32 {
+    if args.is_empty() { println!("usage: rm <name|path|id> [more targets...] (comma-separated ok, quote names with spaces)"); return 2; }
+    let targets = split_targets(args);
+    if targets.len() == 1 { return cli_rm_one(&targets[0]); }
+    let (mut removed, mut refused, mut not_found, mut failed) = (0usize, 0usize, 0usize, 0usize);
+    let mut first_err = 0i32;
+    for t in &targets {
+        println!("-- rm target: {}", t);
+        let code = cli_rm_one(t);
+        match code {
+            0 => removed += 1,
+            5 | 6 => refused += 1,
+            4 => not_found += 1,
+            _ => failed += 1,
+        }
+        if code != 0 && first_err == 0 { first_err = code; }
+    }
+    println!("RM_SUMMARY targets={} removed={} refused={} not_found={} failed={}",
+        targets.len(), removed, refused, not_found, failed);
+    if refused == 0 && not_found == 0 && failed == 0 { 0 } else { first_err }
 }
