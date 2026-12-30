@@ -109,6 +109,14 @@ pub fn state_root() -> String {
     format!("{}\\MichStartupMaster", local_app_data().trim_end_matches('\\'))
 }
 
+/// `C:\\PROGRA~1\\App` written out. A path that does not exist stays as it is.
+pub fn long_path(path: &str) -> String {
+    let wide = to_wide(path);
+    let mut buffer = vec![0u16; 1024];
+    let written = unsafe { windows::Win32::Storage::FileSystem::GetLongPathNameW(windows::core::PCWSTR::from_raw(wide.as_ptr()), Some(&mut buffer)) } as usize;
+    if written == 0 || written > buffer.len() { path.to_string() } else { String::from_utf16_lossy(&buffer[..written]) }
+}
+
 pub fn canonical(path: &str) -> String {
     // GetFullPathNameW-normalized form without touching the filesystem.
     let wide = to_wide(path);

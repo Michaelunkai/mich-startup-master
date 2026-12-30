@@ -271,7 +271,7 @@ pub fn ui_self_test() -> String {
         ($condition:expr) => {{
             checks += 1;
             if !$condition {
-                return format!("UI_SELF_TEST failed at check {}", checks);
+                return format!("UI_SELF_TEST failed at check {}: {}", checks, stringify!($condition));
             }
         }};
     }
@@ -413,9 +413,16 @@ pub fn ui_self_test() -> String {
     let bulk_many: Vec<StartupItem> = (0..6).map(|n| bulk_item(n, n == 0)).collect();
     let bulk_rows = build_visible_rows(&bulk_many, "Apps", "");
     require!(bulk_rows.len() == 1 && bulk_rows[0].routes.len() == 6);
-    let confirm = bulk_confirm_text(&bulk_rows[0], false).unwrap_or_default();
-    require!(confirm.starts_with("Disable 6 startup entries for BulkApp?") && confirm.contains("1 of them is expert-level") && confirm.contains("undo"));
+    // Switching off is one click, whatever it is. Switching many on asks.
+    require!(bulk_confirm_text(&bulk_rows[0], false).is_none());
+    let bulk_off: Vec<StartupItem> = bulk_many.iter().cloned().map(|mut x| { x.enabled = false; x }).collect();
+    let confirm = bulk_confirm_text(&build_visible_rows(&bulk_off, "Apps", "")[0], true).unwrap_or_default();
+    require!(confirm.starts_with("Enable 6 startup entries for BulkApp?") && confirm.contains("1 of them is expert-level") && confirm.contains("undo"));
     require!(bulk_confirm_text(&bulk_rows[0], true).is_none());
+    let mut shown = bulk_many.clone();
+    apply_change(&mut shown, &bulk_many[..2], false);
+    require!(shown.iter().filter(|x| !x.enabled).count() == 2);
+    require!(failure_text("Disable failed at stage x (route y); restored. Cause: access denied.").starts_with("access denied \u{2014} Disable failed"));
     let bulk_small: Vec<StartupItem> = (0..2).map(|n| bulk_item(n, false)).collect();
     require!(bulk_confirm_text(&build_visible_rows(&bulk_small, "Apps", "")[0], false).is_none());
     // Box 1: status bar returns to live after a failed action (hold expires, scan done); never sticks on scanning.

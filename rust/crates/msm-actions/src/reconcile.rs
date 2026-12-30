@@ -246,7 +246,7 @@ pub fn boot_reconcile_once() -> String {
             Ok(receipt) => results.push(receipt),
             Err(e) => results.push(format!("managed-dedupe-error={}", error_kind(&e))),
         }
-        results.push(protected_disabled::enforce_protected());
+        results.push(crate::guard::enforce_receipt());
         results.push(protected_quiet::enforce_protected());
         results.push(crate::agent::enforce_enabled(true));
         format!("BOOT_RECONCILE {}", results.join(" | "))

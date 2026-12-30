@@ -8,6 +8,8 @@ pub mod agent;
 pub mod reconcile;
 pub mod purge;
 pub mod erase;
+pub mod probe;
+pub mod guard;
 
 pub use mutation::*;
 

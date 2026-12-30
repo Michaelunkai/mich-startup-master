@@ -53,6 +53,10 @@ pub fn try_split_command(command: &str) -> Option<(String, String)> {
 
 /// Resolve a .lnk shortcut to (target, arguments) via IShellLinkW.
 pub fn resolve_shortcut(shortcut_path: &str) -> (String, String) {
+    // Without COM on the calling thread every shortcut would come back unresolved.
+    struct Com(bool);
+    impl Drop for Com { fn drop(&mut self) { if self.0 { unsafe { windows::Win32::System::Com::CoUninitialize() } } } }
+    let _com = Com(unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED) }.is_ok());
     unsafe {
         use windows::core::{Interface, PCWSTR};
         use windows::Win32::Storage::FileSystem::WIN32_FIND_DATAW;
@@ -115,7 +119,7 @@ pub fn is_generic_application_launcher(value: &str) -> bool {
 /// Hosts that run someone else's code: the script or service is the application, never the host.
 pub fn is_shared_host(path: &str) -> bool {
     static RE: Lazy<Regex> = Lazy::new(|| Regex::new(
-        r"(?i)^(svchost|wscript|cscript|powershell|pwsh|cmd|conhost|openconsole|rundll32|regsvr32|mshta|dllhost|taskhostw|msiexec|pythonw?[\d.]*|pyw?|uvw?|node|bun|deno|javaw?|dotnet|autohotkey\w*|bash|wsl|msedgewebview2)(\.exe)?$").unwrap());
+        r"(?i)^(svchost|explorer|wscript|cscript|powershell|pwsh|cmd|conhost|openconsole|rundll32|regsvr32|mshta|dllhost|taskhostw|msiexec|pythonw?[\d.]*|pyw?|uvw?|node|bun|deno|javaw?|dotnet|autohotkey\w*|bash|wsl|msedgewebview2)(\.exe)?$").unwrap());
     RE.is_match(value_file_name(path))
 }
 
@@ -133,6 +137,21 @@ pub fn command_scripts(command: &str) -> Vec<String> {
         if !result.contains(&script) { result.push(script); }
     }
     result
+}
+
+/// A browser that opens one page or web app: the page is what starts, not the browser.
+pub fn opens_a_page(command: &str) -> bool {
+    static PAGE: Lazy<Regex> = Lazy::new(|| Regex::new(
+        r#"(?i)(?:chrome|msedge|brave|vivaldi|opera|firefox|chrome_proxy|msedge_proxy)\.exe"?\s.*(?:https?://|file:///|--app(?:-id)?=)"#).unwrap());
+    PAGE.is_match(command)
+}
+
+/// The program a launcher script is told to start: `wscript.exe "D:\\tools\\quiet.vbs" "C:\\App\\app.exe"`.
+pub fn program_after_script(command: &str) -> Option<String> {
+    static PROGRAM: Lazy<Regex> = Lazy::new(|| Regex::new(
+        r#"(?i)\.(?:vbs|vbe|js|ps1|cmd|bat|ahk|py|pyw)"?\s+(?:.*?\s)??"?([a-z]:\\[^"<>|*?]+?\.exe)\b"#).unwrap());
+    let program = PROGRAM.captures(&expand_env(command).replace('/', "\\"))?[1].to_string();
+    (!is_shared_host(&program)).then_some(program)
 }
 
 /// C# `IsGenericHostExecutable`.
@@ -651,7 +670,10 @@ pub fn read_installed_product_name_prefixes(diagnostics: Option<&mut Vec<Startup
                 let icon_directory = if display_icon.trim().is_empty() { String::new() } else {
                     crate::paths::canonical(&display_icon).rsplit_once('\\').map(|(dir, _)| dir.to_string()).unwrap_or_default()
                 };
-                for prefix in [install_location, icon_directory] {
+                // An icon borrowed from another program (a web app shows its browser's) says nothing about ownership.
+                let (own, icon) = (install_location.to_lowercase(), icon_directory.to_lowercase());
+                let borrowed = own.contains(":\\") && !icon.starts_with(&own) && !own.starts_with(&icon);
+                for prefix in [install_location, if borrowed { String::new() } else { icon_directory }] {
                     if prefix.trim().is_empty() || !std::path::Path::new(&prefix).is_absolute() {
                         continue;
                     }

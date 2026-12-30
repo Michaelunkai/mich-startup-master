@@ -21,6 +21,8 @@
 - `--export` → TSV via BuildStartupExportTsv
 - `--get-item <key>` → ID:/Name:/Source:/Scope:/Enabled:/Location:/Command:/Status:/Risk:/CanDisable:/IsManaged:/ApplicationIdentity:/MutationCapability:/MutationReason:/RequiresExpertConfirmation:/RequiresElevation:/RequiresReboot:/ExternalAuthority: + `---` separator; key matches Id|Location first, then Name (TrimStart '\'); not found=4, ambiguous=5
 - `--set-enabled <key> <true|false>` → disable/enable + rescan verify → `SET_ENABLED <name> requested=<b> verified=<b> matches=<n>`; verified false → exit 3
+- `disable|enable <app> [...] [--plan]` → one row of `starts` by exact name, else the only one containing the text; `DISABLED|ENABLED|INCOMPLETE <app>: <n> entries` + one line per entry; not found=4, ambiguous=5, incomplete=3. Window and command share `msm-ui::apps`
+- `--verify-switches` → read-only; `VERIFY_SWITCHES passed=<b> entries=<n> agree=<n> differs=<n> unreadable=<n> returned=<n>`; exit 0/3
 - `--smoke` → line `SMOKE passed=<b> inventory=<n> invalid=<n> duplicate_ids=<n> provider_errors=<n> type_init_failures=<n> user=<u> appdata=<p>`; pass = count>0 && invalid=0 && dup=0 && providerErr=0 (Id starts `error|` or Status=="Read failed")
 - `--audit-boot` → prints AuditBootCoverage() + AuditTrayCoverage() lines; boot pass regex `independent=true`, `gaps=0`, `errors=0`; tray line `^TRAY_AUDIT apps=(\d+) running=(\d+) findings=(\d+) uncertain=(\d+)` pass = apps>0 && apps==running && findings==0 && uncertain==0. Exit 0 pass / 4 fail.
 - `--verify-live-inventory` → receipt line from MainForm.VerifyLiveInventory, `passed=true` + exit 0 else 4

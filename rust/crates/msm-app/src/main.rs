@@ -86,6 +86,7 @@ fn dispatch(args: &[String]) -> i32 {
         "starts" | "--starts" => { attach_console(); starts(&rest) }
         "start" => { attach_console(); cli_start(&rest) }
         "rm" | "remove" => { attach_console(); cli_rm(&rest) }
+        "disable" | "enable" => { attach_console(); cli_switch(&rest, cmd == "enable") }
         "--list" => { attach_console(); list("all") }
         "--list-enabled" => { attach_console(); list("enabled") }
         "--list-disabled" => { attach_console(); list("disabled") }
@@ -113,9 +114,10 @@ fn dispatch(args: &[String]) -> i32 {
         "--run-now" => { attach_console(); run_now(&rest) }
         "--open-location" => { attach_console(); open_location(&rest) }
         "--open-folders" => { attach_console(); open_folders() }
-        "--repair-rules" => { attach_console(); println!("{} | {} | {}", msm_state::protected_disabled::enforce_protected(), msm_state::protected_quiet::enforce_protected(), msm_actions::agent::enforce_enabled(true)); 0 }
+        "--repair-rules" => { attach_console(); println!("{} | {} | {}", msm_actions::guard::enforce_receipt(), msm_state::protected_quiet::enforce_protected(), msm_actions::agent::enforce_enabled(true)); 0 }
         "--protect-disabled" => { attach_console(); println!("{}", msm_state::protected_disabled::protect_current_disabled()); 0 }
-        "--enforce-disabled" => { attach_console(); println!("{}", msm_state::protected_disabled::enforce_protected()); 0 }
+        "--verify-switches" => { attach_console(); verify_switches() }
+        "--enforce-disabled" => { attach_console(); println!("{}", msm_actions::guard::enforce_receipt()); 0 }
         "--enforce-quiet" => { attach_console(); println!("{}", msm_state::protected_quiet::enforce_protected()); 0 }
         "--enforce-enabled" => { attach_console(); println!("{}", msm_actions::agent::enforce_enabled(false)); 0 }
         "--reconcile-managed-startups" => { attach_console(); reconcile_managed(&rest) }
@@ -153,6 +155,11 @@ SIMPLE COMMANDS:
          --all             Everything
          --routes          Also show every registration behind each app
          --json            Everything, as JSON
+  disable <app> [more]     Switch an app off everywhere it starts, in one go: Run keys, Startup
+                           folder, tasks, services, hidden and leftover entries. It stays off,
+                           also when the app adds itself again. Names as shown by: starts
+         --plan            Only show what would be switched
+  enable <app> [more]      Switch it back on
   start <t1> [t2 ...]      Add MANY targets to Windows boot permanently, silent/tray
                            when possible. Targets: space-separated, comma-separated
                            (start a,b,c), quote names with spaces: start "My App" Steam
@@ -190,6 +197,7 @@ RUN/OPEN:
 
 PROTECTION & REPAIR:
   --protect-disabled       Protect currently disabled items from being re-enabled
+  --verify-switches        Check that every listed switch agrees with Windows (read-only)
   --enforce-disabled       Enforce all protected disabled items
   --enforce-quiet          Enforce all protected quiet (tray) items
   --enforce-enabled        Enforce all managed enabled items
@@ -386,7 +394,9 @@ fn set_enabled(args: &[String]) -> i32 {
     if matches.is_empty() { println!("startup item not found: {}", key); return 4; }
     if matches.len() != 1 { println!("startup item is ambiguous; use its exact id: {} matches={}", key, matches.len()); return 5; }
     let item = matches.into_iter().next().unwrap();
-    let result = if enabled { msm_actions::enable_forced(&item) } else { msm_actions::disable_forced(&item) };
+    let result = if enabled {
+        msm_ui::apps::enable(&msm_core::scan::scan_all(), std::slice::from_ref(&item)).failures.into_iter().next().map_or(Ok(()), Err)
+    } else { msm_actions::disable_forced(&item) };
     if let Err(e) = result { println!("SET_ENABLED_FAILED error={}", e); return 3; }
     let updated: Vec<StartupItem> = msm_core::scan::scan_all().into_iter()
         .filter(|x| x.id.eq_ignore_ascii_case(&item.id) || (x.location.eq_ignore_ascii_case(&item.location) && x.name.eq_ignore_ascii_case(&item.name)))
@@ -988,26 +998,76 @@ fn log_crash(message: &str) {
     }
 }
 
-/// `--set-app-enabled <name-substring> <true|false>` — exactly the UI one-click row toggle.
+/// `--verify-switches` - read-only: does the switch of every listed entry agree with Windows right now, and
+/// can every one of them be switched off? Also names disabled entries that something switched back on.
+fn verify_switches() -> i32 {
+    let items = msm_core::scan::scan_all();
+    let (mut agree, mut wrong, mut unread) = (0usize, 0usize, 0usize);
+    let differs = |item: &StartupItem| msm_actions::probe::is_off(item) == Some(item.enabled);
+    // Something may flip between the scan and the check: what differs is scanned once more.
+    let items = if items.iter().any(differs) { msm_core::scan::scan_all() } else { items };
+    for item in items.iter().filter(|i| !i.id.starts_with("error|")) {
+        match msm_actions::probe::is_off(item) {
+            Some(off) if off != item.enabled => agree += 1,
+            Some(off) => { wrong += 1; println!("DIFFERS listed={} windows={} {} | {} | {}", if item.enabled { "on" } else { "off" }, if off { "off" } else { "on" }, item.source, item.name, item.location); }
+            None => { unread += 1; println!("UNREADABLE {} | {} | {}", item.source, item.name, item.id); }
+        }
+    }
+    let returned = msm_actions::guard::returned_routes();
+    for item in &returned { println!("RETURNED {} | {} | {}", item.source, item.name, item.location); }
+    println!("VERIFY_SWITCHES passed={} entries={} agree={} differs={} unreadable={} returned={}", wrong == 0 && unread == 0, agree + wrong + unread, agree, wrong, unread, returned.len());
+    if wrong == 0 && unread == 0 { 0 } else { 3 }
+}
+
+/// `--set-app-enabled <name> <true|false>` - older spelling of `enable` and `disable`.
 fn set_app_enabled(args: &[String]) -> i32 {
     if args.len() < 2 { println!("usage: --set-app-enabled <name> <true|false>"); return 2; }
-    let enable = args[1].eq_ignore_ascii_case("true");
-    let needle = args[0].to_lowercase();
-    let find = |items: &[msm_core::model::StartupItem]| {
-        msm_ui::view::build_visible_rows_sorted(items, "Apps", "", msm_ui::view::SortMode::Smart)
-            .into_iter().find(|r| r.display_name.to_lowercase().contains(&needle))
-    };
+    cli_switch(&args[..1], args[1].eq_ignore_ascii_case("true"))
+}
+
+/// `disable <app> [more...]` / `enable <app> [more...]` - the same one click as in the window: every entry of
+/// the app, hidden ones and leftovers included, checked against Windows afterwards.
+fn cli_switch(args: &[String], on: bool) -> i32 {
+    let (verb, done) = if on { ("enable", "ENABLED") } else { ("disable", "DISABLED") };
+    let plan_only = args.iter().any(|a| a == "--plan");
+    let args: Vec<String> = args.iter().filter(|a| *a != "--plan").cloned().collect();
+    let args = &args[..];
+    if args.is_empty() { println!("usage: {} <app name> [more names...] [--plan]   (names as shown by: starts)", verb); return 2; }
     let items = msm_core::scan::scan_all();
-    let Some(row) = find(&items) else { println!("row not found: {}", args[0]); return 4 };
-    let candidates = msm_ui::view::bulk_state_candidates(&row, enable);
-    let (done, failures) = msm_actions::set_routes_best_effort(&candidates, enable);
-    let after = msm_core::scan::scan_all();
-    let rows_after = msm_ui::view::build_visible_rows_sorted(&after, "Apps", "", msm_ui::view::SortMode::Smart);
-    let status = rows_after.iter().filter(|r| r.display_name.to_lowercase().contains(&needle))
-        .map(|r| format!("[{} | {} | off={} on={} routes={}]", r.display_name, r.status_text(), r.all_disabled(), r.all_enabled(), r.routes.len())).collect::<Vec<_>>().join(" ");
-    println!("SET_APP row={} applied={} failures={} AFTER: {}", row.display_name, done, failures.len(), status);
-    for f in failures.iter().take(8) { println!("FAIL {}", f); }
-    0
+    let rows = msm_ui::view::build_app_rows_with_hidden(&items, msm_ui::view::SortMode::Name);
+    // One name with spaces needs no quotes.
+    let joined = args.join(" ");
+    let targets = if args.len() > 1 && msm_ui::apps::find(&rows, &joined).is_ok() { vec![joined] } else { split_targets(args) };
+    let mut code = 0;
+    for target in targets {
+        let row = match msm_ui::apps::find(&rows, &target) {
+            Ok(row) => row,
+            Err(near) if near.is_empty() => { println!("NOT_FOUND {}", target); code = 4; continue; }
+            Err(near) => {
+                println!("AMBIGUOUS '{}' fits {} apps, use the full name:", target, near.len());
+                near.iter().take(20).for_each(|name| println!("  {}", name));
+                code = 5;
+                continue;
+            }
+        };
+        if plan_only {
+            let routes = if on { msm_ui::view::bulk_state_candidates(row, true) } else { msm_ui::apps::disable_plan(&items, &row.routes).0 };
+            println!("PLAN {} {}: {} {}, nothing changed", verb, row.display_name, routes.len(), if routes.len() == 1 { "entry" } else { "entries" });
+            for route in &routes { println!("  {} | {} | {}", route.source, route.name, route.location); }
+            continue;
+        }
+        let outcome = if on { msm_ui::apps::enable(&items, &row.routes) } else { msm_ui::apps::disable(&items, &row.routes, &row.display_name) };
+        // Ask Windows, not the plan: what is still in the other state?
+        let wrong: Vec<&StartupItem> = outcome.routes.iter().filter(|r| msm_actions::probe::is_off(r) == Some(on)).collect();
+        let ok = wrong.is_empty() && outcome.failures.is_empty();
+        println!("{} {}: {} {}", if ok { done } else { "INCOMPLETE" }, row.display_name, outcome.done, if outcome.done == 1 { "entry" } else { "entries" });
+        for route in &outcome.routes { println!("  {} {} - {}", if wrong.iter().any(|w| w.id == route.id) { "STILL" } else if on { "on " } else { "off" }, route.source, route.location); }
+        for name in &outcome.left_on { println!("  left on, a device needs this driver: {}", name); }
+        if !on { if let Some(warning) = msm_ui::apps::boot_warning(&outcome.routes) { println!("  {}", warning); } }
+        for failure in &outcome.failures { println!("  FAILED {}", failure); }
+        if !ok { code = 3; }
+    }
+    code
 }
 
 /// `--list-mixed` — every visible row that is not uniformly On/Off, with per-route state.
@@ -1029,14 +1089,9 @@ fn list_mixed() -> i32 {
 
 // ---- Simple CLI: starts / start / rm (Michael's three verbs) ----
 
-const PROTECTED_NEEDLES: [&str; 8] = [
-    "qrpowershellconnect-watchdog", "autowork-watchdog", "qrmcp", "pc-mcp",
-    "sshd", "tailscale", "blackcinema", "michstartupmasterapp",
-];
-
 fn is_protected(item: &StartupItem) -> bool {
     let hay = format!("{} {} {} {}", item.name, item.location, item.command, item.id).to_lowercase();
-    PROTECTED_NEEDLES.iter().any(|n| hay.contains(n))
+    msm_core::util::is_own_infrastructure(&hay)
 }
 
 /// `starts` - what starts with Windows, one line per app, with measured resource use. Uses the same
@@ -1217,7 +1272,7 @@ fn cli_start(args: &[String]) -> i32 {
 fn cli_rm_one(key: &str) -> i32 {
     let key = key.trim().trim_matches('"').to_string();
     let needle = key.to_lowercase();
-    if PROTECTED_NEEDLES.iter().any(|n| needle.contains(n)) {
+    if msm_core::util::is_own_infrastructure(&needle) {
         println!("RM_REFUSED protected={} (watchdog/sshd/Tailscale/pc-mcp are never removed)", key);
         return 6;
     }

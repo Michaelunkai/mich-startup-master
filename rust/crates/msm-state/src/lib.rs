@@ -14,6 +14,7 @@ pub mod known;
 pub mod wmi_guard;
 pub mod denied;
 pub mod changed_at;
+pub mod disabled_apps;
 pub mod cache;
 
 use msm_core::util::eq_ci;

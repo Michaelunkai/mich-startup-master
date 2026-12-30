@@ -212,6 +212,24 @@ pub fn open_subkey(root: RegRoot, sub_key: &str, view: RegView) -> Option<RegKey
     }
 }
 
+/// Prefix of a registration whose key itself is the switch: under this name Windows does not find it.
+pub const PARKED: &str = "MSM-off-";
+
+/// Rename one key below its parent. Everything in it is kept.
+pub fn rename_subkey(root: RegRoot, parent: &str, from: &str, to: &str, view: RegView) -> Result<(), String> {
+    let mut hkey = HKEY::default();
+    let (wide, from, to) = (crate::paths::to_wide(parent), crate::paths::to_wide(from), crate::paths::to_wide(to));
+    let access = windows::Win32::System::Registry::REG_SAM_FLAGS(windows::Win32::System::Registry::KEY_ALL_ACCESS.0 | view.wow_flag());
+    unsafe {
+        if RegOpenKeyExW(root.predefined(), PCWSTR(wide.as_ptr()), None, access, &mut hkey).is_err() {
+            return Err(format!("Registry startup key is missing or not writable: {}", parent));
+        }
+        let handle = RegKeyHandle(hkey);
+        windows::Win32::System::Registry::RegRenameKey(handle.0, PCWSTR(from.as_ptr()), PCWSTR(to.as_ptr())).ok()
+            .map_err(|e| format!("Windows refused to rename the registration: {}", e.message()))
+    }
+}
+
 /// Open with read+write (used for the write preflight and mutations).
 pub fn open_subkey_write(root: RegRoot, sub_key: &str, view: RegView) -> Option<RegKeyHandle> {
     let wide = crate::paths::to_wide(sub_key);
@@ -284,7 +302,9 @@ impl RegKeyHandle {
                 if result == ERROR_NO_MORE_ITEMS || result.is_err() {
                     break;
                 }
-                names.push(crate::paths::wide_to_string(&buffer[..size as usize]));
+                let name = crate::paths::wide_to_string(&buffer[..size as usize]);
+                // Switched off by this app: Windows does not recognise the name, and the scan must not either.
+                if !name.starts_with(PARKED) { names.push(name); }
             }
         }
         names
@@ -576,17 +596,19 @@ fn trusted_installer_write(root: RegRoot, sub_key: &str, value_name: &str, view:
     let _guard = TI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let vflag = match view { RegView::Registry32 => " /reg:32", RegView::Registry64 => " /reg:64", RegView::Default => "" };
     let full = format!("HKLM\\{}", sub_key.trim_matches('\\'));
+    let named = if value_name.is_empty() { "/ve".to_string() } else { format!("/v \"{}\"", value_name) };
     let cmd = match set {
-        None => format!("reg delete \"{}\" /v \"{}\" /f{}", full, value_name, vflag),
+        None => format!("reg delete \"{}\" {} /f{}", full, named, vflag),
         Some((kind, value)) => {
             let (t, data) = match (kind, value) {
                 (RegKind::String, RegValue::Str(s)) => ("REG_SZ", s.clone()),
                 (RegKind::ExpandString, RegValue::Str(s)) => ("REG_EXPAND_SZ", s.clone()),
                 (RegKind::DWord, RegValue::DWord(v)) => ("REG_DWORD", v.to_string()),
+                (RegKind::MultiString, RegValue::MultiString(parts)) => ("REG_MULTI_SZ", parts.join("\\0")),
                 _ => return Err("This registry value type cannot be written through the TrustedInstaller route".into()),
             };
             if data.contains('"') { return Err("Registry value contains a quote; refusing the TrustedInstaller route".into()); }
-            format!("reg add \"{}\" /v \"{}\" /t {} /d \"{}\" /f{}", full, value_name, t, data, vflag)
+            format!("reg add \"{}\" {} /t {} /d \"{}\" /f{}", full, named, t, data, vflag)
         }
     };
     let sc = |args: &[&str]| -> String {

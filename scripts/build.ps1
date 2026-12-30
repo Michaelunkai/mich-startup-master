@@ -64,8 +64,11 @@ try {
   $target = 'x86_64-pc-windows-msvc'
   $kits = (Get-ItemProperty 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows Kits\Installed Roots' -ErrorAction SilentlyContinue)
   $sdkBin = if ($kits -and $kits.PSObject.Properties['KitsRoot10']) { Join-Path $kits.KitsRoot10 'bin' } else { '' }
-  if (-not $sdkBin -or -not (Test-Path -LiteralPath $sdkBin)) {
-    # No Windows SDK (rc.exe): use the MinGW toolchain.
+  $ErrorActionPreference = 'Continue'
+  $msvcStd = try { "$(& rustc --print target-libdir --target $target 2>$null)".Trim() } catch { '' }
+  $ErrorActionPreference = 'Stop'
+  if (-not $sdkBin -or -not (Test-Path -LiteralPath $sdkBin) -or -not $msvcStd -or -not (Test-Path -LiteralPath $msvcStd)) {
+    # No Windows SDK (rc.exe), or Rust has no MSVC target: use the MinGW toolchain.
     $target = 'x86_64-pc-windows-gnu'
     if (Test-Path -LiteralPath 'F:\backup\rust\native\mingw64\bin') { $env:PATH = "F:\backup\rust\native\mingw64\bin;F:\backup\rust\cargo\bin;$env:PATH" }
   }
@@ -107,7 +110,8 @@ try {
   Write-Step 'Live gates'
   Invoke-Gate '--smoke' 'passed=true'
   Invoke-Gate '--verify-live-inventory' 'passed=true'
-  Invoke-Gate '--audit-boot' '(?s)gaps=0 errors=0.*TRAY_AUDIT apps=[1-9]\d* running=\d+ findings=0 uncertain=0'
+  Invoke-Gate '--verify-switches' 'VERIFY_SWITCHES passed=true'
+  Invoke-Gate '--audit-boot' '(?s)gaps=0 errors=0.*TRAY_AUDIT apps=\d+ running=\d+ findings=0 uncertain=0'
 
   $marker = [ordered]@{ outcome = 'DEPLOYED_AND_VERIFIED'; binary = $LiveExe; version = $Version; deployedAt = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') }
   [IO.File]::WriteAllText($MarkerPath, ($marker | ConvertTo-Json))

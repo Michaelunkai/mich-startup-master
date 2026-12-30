@@ -211,6 +211,7 @@ pub fn restore(backup_id: &str) -> Result<String, String> {
     for key in &backup.deny_keys {
         denied::remove(key);
     }
+    msm_state::disabled_apps::remove_named(&backup.label);
     let _ = std::fs::remove_file(&path);
     Ok(backup.label)
 }

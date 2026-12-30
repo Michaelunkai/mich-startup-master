@@ -240,6 +240,8 @@ pub fn is_app_route(item: &StartupItem) -> bool {
 /// that starts by itself.
 pub fn is_windows_component(item: &StartupItem) -> bool {
     if matches!(item.source.as_str(), "Protocol Handler" | "Context Menu Handler" | "User COM Registration") { return true; }
+    // Somebody put it there to run at sign-in, whatever program it runs through.
+    if matches!(item.source.as_str(), "Registry Run" | "Registry RunOnce" | "Startup Folder" | "Startup Command") { return false; }
     if item.source.starts_with("Scheduled Task") && item.location.to_lowercase().starts_with(r"\microsoft\windows\") { return true; }
     let command = msm_core::util::expand_env(&readable_command(&item.command)).to_lowercase().replace('/', "\\");
     if command.contains(r"\microsoft\windows defender\") || command.contains(r"\program files\windows defender\") { return true; }
@@ -256,12 +258,22 @@ pub fn canonical_target_identity(item: &StartupItem) -> String {
     if item.source == "Startup Approval" {
         return format!("approval:{}", if item.id.is_empty() { item.location.clone() } else { item.id.clone() });
     }
+    if msm_core::humans::opens_a_page(&item.command) {
+        return format!("raw:{}", item.command.trim().to_lowercase().split_whitespace().collect::<Vec<_>>().join(" "));
+    }
     let mut target = String::new();
     let mut arguments = String::new();
-    if item.source == "Startup Folder" && item.command.to_lowercase().ends_with(".lnk") {
-        let (t, a) = msm_core::humans::resolve_shortcut(&item.command);
-        target = t;
-        arguments = a;
+    if item.source == "Startup Folder" {
+        // A switched-off file lies in this app's own folder. It is still the file it was.
+        let original = if item.id.starts_with("disabled|folder|") { &item.status } else { &item.command };
+        if original.to_lowercase().ends_with(".lnk") {
+            let (t, a) = msm_core::humans::resolve_shortcut(&item.command);
+            if t != item.command { target = t; arguments = a; }
+        }
+        if msm_core::humans::is_shared_host(&target) {
+            target = msm_core::humans::command_scripts(&arguments).into_iter().next().unwrap_or_default();
+        }
+        if target.trim().is_empty() { target = original.clone(); }
     }
     if target.trim().is_empty() {
         if let Some((t, a)) = msm_core::humans::try_decode_tray_payload(&item.command) {
@@ -278,6 +290,7 @@ pub fn canonical_target_identity(item: &StartupItem) -> String {
     }
     if let Some((t, _)) = msm_core::humans::try_split_command(&item.command) {
         if msm_core::humans::is_shared_host(&t) {
+            if let Some(program) = msm_core::humans::program_after_script(&item.command) { return normalize_target_identity(&program); }
             // Everything behind one host would share a row, and one click would switch all of it.
             if matches!(item.source.as_str(), "Windows Service" | "Service (Trigger Start)" | "Service Dependency") {
                 return format!("service:{}", item.location.trim_end_matches('\\').rsplit('\\').next().unwrap_or("").to_lowercase());
@@ -306,8 +319,14 @@ pub fn normalize_target_identity(target: &str) -> String {
 
 /// C# `ApplicationGroupIdentity`.
 pub fn application_group_identity(item: &StartupItem) -> String {
+    // A redirection usually blocks its program: switching the app off must not take the block away.
+    // Services and tasks of Windows share its programs without having anything to do with each other.
+    let own_row = item.source == "Image Hijack" || ((item.source.contains("Service") || item.source.starts_with("Scheduled Task")) && is_windows_component(item));
+    if own_row { return format!("entry:{}", if item.id.is_empty() { format!("{}|{}|{}", item.source, item.location, item.name) } else { item.id.clone() }.to_lowercase()); }
+    if item.id.starts_with("disabled|folder|") { return canonical_target_identity(item); }
     // The product that owns an interpreter does not own the scripts it runs.
-    let host_only = item.application_identity.strip_prefix("path:").is_some_and(msm_core::humans::is_shared_host)
+    let host_only = msm_core::humans::opens_a_page(&item.command) || msm_core::humans::program_after_script(&item.command).is_some()
+        || item.application_identity.strip_prefix("path:").is_some_and(msm_core::humans::is_shared_host)
         || (item.application_identity.starts_with("installed-product:")
             && msm_core::humans::try_split_command(&item.command).is_some_and(|(target, _)| msm_core::humans::is_shared_host(&target)));
     if !item.application_identity.trim().is_empty() && !host_only {
@@ -379,7 +398,7 @@ fn build_rows(items: &[StartupItem], filter: &str, query: &str, sort: SortMode, 
                 None => groups.push((identity, vec![item.clone()])),
             }
         }
-        for (identity, routes) in groups {
+        for (identity, routes) in crate::apps::merge(groups) {
             if !filtered.is_empty() && !routes.iter().any(|x| search_text(x).to_lowercase().contains(&filtered)) {
                 continue;
             }
@@ -412,10 +431,10 @@ fn build_rows(items: &[StartupItem], filter: &str, query: &str, sort: SortMode, 
     // Disambiguate repeated display names: "Name  ·  parent\file".
     let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for row in &rows {
-        *counts.entry(row.routes[row.primary.min(row.routes.len() - 1)].human_name().to_lowercase()).or_insert(0) += 1;
+        *counts.entry(crate::apps::name_of(&row.routes, row.primary).to_lowercase()).or_insert(0) += 1;
     }
     for row in &mut rows {
-        let human = row.routes[row.primary.min(row.routes.len() - 1)].human_name().to_string();
+        let human = crate::apps::name_of(&row.routes, row.primary);
         row.display_name = if counts.get(&human.to_lowercase()).copied().unwrap_or(0) > 1 {
             let primary_item = &row.routes[row.primary.min(row.routes.len() - 1)];
             format!("{}  \u{00B7}  {}", human, readable_disambiguator(&row.target_identity, primary_item))
@@ -639,9 +658,27 @@ pub fn bulk_state_candidates(row: &InventoryRow, enabled_state: bool) -> Vec<Sta
         .collect()
 }
 
-/// Confirmation text for a bulk action (many routes, or any expert-level route); `None` when the
-/// action is small and ordinary enough to run straight away (Undo covers it).
+/// Show the result of an action at once, before the next scan confirms it: a row that still looks
+/// switched on invites a second click.
+pub fn apply_change(items: &mut [StartupItem], routes: &[StartupItem], enabled: bool) {
+    for item in items.iter_mut().filter(|item| routes.iter().any(|route| route.id == item.id)) {
+        item.enabled = enabled;
+        item.verified_state = if enabled { "Enabled" } else { "Disabled" }.into();
+    }
+}
+
+/// The reason first, the technical wrapping after it: the status line is one line long.
+pub fn failure_text(error: &str) -> String {
+    match error.rsplit_once("Cause: ") {
+        Some((detail, cause)) => format!("{} \u{2014} {}", cause.trim().trim_end_matches('.'), detail.trim()),
+        None => error.to_string(),
+    }
+}
+
+/// Confirmation text for switching many or expert-level routes on. Switching off never asks: one click,
+/// and Undo.
 pub fn bulk_confirm_text(row: &InventoryRow, enable: bool) -> Option<String> {
+    if !enable { return None; }
     let candidates = bulk_state_candidates(row, enable);
     let total = candidates.len();
     let expert = candidates.iter().filter(|route| route.requires_expert_confirmation).count();

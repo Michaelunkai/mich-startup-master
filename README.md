@@ -15,6 +15,19 @@ It keeps two questions apart that startup tools usually blur:
 
 The app stays in the system tray. A logon task (`\MichStartupMaster\MichStartupMasterApp`) starts it at sign-in.
 
+## What changed in 3.4.0
+
+- **Switching an app off always works, in one click and without a dialog.** The list shows the result at once (about a quarter of a second instead of several seconds). An entry that is already off or gone counts as done, so a second click no longer ends in "The system cannot find the file specified". A file in use or a program writing at the same moment is retried. A Run value or Startup file that Windows will not let go of is switched off by Windows' own flag instead.
+- **One app is one row with one easy name.** Run keys, Startup files, tasks, services, store-app startups and leftover flags of the same app are combined, and one click switches off all of them, hidden ones included. Services and tasks of Windows itself, web pages opened in a browser, and different programs behind one launcher script stay apart.
+- **Off stays off, in real time.** A program that switches itself back on is switched off again within about a second instead of within five minutes. When an app that you switched off adds a new entry (a new updater version, a task instead of a Run value), that goes off too. Only **Enable** in this app lifts it.
+- **Undo works.** It used to report success without changing anything. Enabling an entry again is no longer reverted by the guard a few minutes later.
+- **Every place Windows starts something from at boot and sign-in is listed.** Added: sign-in options and filters, Group Policy extensions, Explorer's own startup objects, Winsock name providers, font drivers, command-prompt AutoRun, more shell handlers, and 32-bit Run keys in real time. Compared with Microsoft Autoruns: what only Autoruns lists (media filters, a few browser protocol handlers, services that start on demand) does not start at boot or sign-in.
+- New entries appear within seconds while the window is hidden, and the app still uses next to no CPU: a cheap fingerprint decides whether a scan is needed.
+- Every listed kind can be switched off and comes back with everything it had, including Winlogon parts, list values, browser helpers and policy scripts.
+- Services are set to **Disabled**, not to "on demand", which Windows can still start by itself.
+- Drivers that a keyboard, disk or display depends on are left on when their app is switched off, and named. Clicking such a driver itself still switches it off.
+- New commands: `disable <app>`, `enable <app>` (with `--plan` to only look) and `--verify-switches`.
+
 ## What changed in 3.3.1
 
 - Command output can be cut short (`starts | head`) without being recorded as a crash.
@@ -54,7 +67,7 @@ The app stays in the system tray. A logon task (`\MichStartupMaster\MichStartupM
 - Microsoft Office add-ins and per-user COM class registrations
 - Packaged application StartupTasks
 
-Boot-critical and externally managed routes are shown read-only, with the reason.
+Everything listed can be switched off. When it is a part of Windows, the app says so right after the click and offers Undo.
 
 ## Quiet (tray) mode
 
@@ -69,12 +82,15 @@ Boot-critical and externally managed routes are shown read-only, with the reason
 |---|---|
 | `starts` | What starts with Windows, with measured memory, CPU and disk use. Options: `--windows`, `--disabled`, `--all`, `--routes`, `--json` |
 | `start <path\|name> [...]` | Add one or more apps to Windows startup, quiet when possible |
+| `disable <app> [...]` | Switch an app off everywhere it starts, and keep it off. `--plan` only shows what would change |
+| `enable <app> [...]` | Switch it back on |
 | `rm <name\|path\|id> [...]` | Remove one or more apps from startup, with a restorable backup |
 | `--list` | JSON inventory |
 | `--set-enabled <id> <true\|false>` | Change one route and verify the result |
 | `--toggle-popup <id>` | Switch a route between Window and Quiet |
 | `--smoke` | Read-only inventory check |
 | `--verify-live-inventory` | Prove the dashboard matches the live inventory, each route exactly once |
+| `--verify-switches` | Check that every listed switch agrees with Windows, and name disabled entries that are on |
 | `--audit-boot` | Second, independent enumeration: reports `gaps` and `errors` |
 | `--help` | Every command |
 
@@ -92,6 +108,7 @@ Needs Rust and either the MSVC Build Tools with a Windows SDK, or a MinGW-w64 to
 ```powershell
 .\scripts\test.ps1 -TestAppPath .\build\MichStartupMaster.exe   # safe suite, read-only or isolated
 .\Stop-MichStartupMaster.ps1                                    # stop the resident app
+.\scripts\live-proof.ps1                                        # disable, comeback, enable on throwaway entries (elevated)
 ```
 
 ## Layout
@@ -101,6 +118,7 @@ build\MichStartupMaster.exe    the deployed app
 rust\                          source: 7 crates, see rust\README-RUST.md
 scripts\build.ps1              build, test and guarded deploy
 scripts\test.ps1               test suite
+scripts\live-proof.ps1         proof on real, throwaway startup entries
 Stop-MichStartupMaster.ps1     graceful stop
 DESIGN.md                      UI design system
 docs\spec-rust\                behaviour contract the code refers to

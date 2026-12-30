@@ -2,6 +2,7 @@
 //! rendered by msm-app (egui); this crate stays headless-testable.
 
 pub mod view;
+pub mod apps;
 pub mod verify;
 pub mod appicon;
 

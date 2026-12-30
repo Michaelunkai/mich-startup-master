@@ -52,14 +52,13 @@ fn retired_disabled_record_is_not_resurrected() {
     disabled::remove(&id);
     assert!(disabled::load_disabled_items().is_empty());
     // boot reconcile reads/enforces; nothing may bring the record back
-    let _ = protected_disabled::enforce_protected();
     let _ = protected_quiet::enforce_protected();
     assert!(disabled::load_disabled_items().is_empty());
     assert!(std::fs::read_to_string(msm_state::disabled_store()).unwrap().trim().is_empty());
 }
 
 #[test]
-fn protected_disabled_enforce_counts_and_keeps_store() {
+fn protected_disabled_store_adds_and_removes_one_row() {
     let _f = Fixture::new("protdis");
     let mut it = item("Ghost", r"C:\no\such\ghost.exe");
     it.id = "disabled|folder|abc".into();
@@ -68,13 +67,10 @@ fn protected_disabled_enforce_counts_and_keeps_store() {
     protected_disabled::protect(&it);
     let key = protected_disabled::key_for_item(&it);
     assert!(protected_disabled::is_protected(&key));
-    let before = std::fs::read(msm_state::protected_disabled_store()).unwrap();
-    let receipt = protected_disabled::enforce_protected();
-    assert!(receipt.starts_with("ENFORCE_DISABLED protected=1 actions=0 failures=0"), "{}", receipt);
-    assert_eq!(std::fs::read(msm_state::protected_disabled_store()).unwrap(), before);
+    assert_eq!(protected_disabled::load_rows_cached().len(), 1);
     protected_disabled::unprotect(&it);
     assert!(!protected_disabled::is_protected(&key));
-    assert!(protected_disabled::enforce_protected().contains("protected=0 actions=0"));
+    assert!(protected_disabled::load_rows_cached().is_empty());
 }
 
 #[test]
@@ -89,6 +85,41 @@ fn protected_quiet_missing_target_fails_without_touching_store() {
     assert_eq!(std::fs::read(msm_state::protected_quiet_store()).unwrap(), before);
     protected_quiet::unprotect_task(task);
     assert!(!protected_quiet::is_protected(task));
+}
+
+#[test]
+fn one_record_per_place_and_the_first_start_type_wins() {
+    let _f = Fixture::new("place");
+    let add = |status: &str| disabled::add("service", "Svc", "Machine", "x.exe", r"HKLM\Services\Svc", status);
+    add("Svc\t2");
+    add("Svc\t3"); // a program made it manual, then it was switched off again
+    assert_eq!(disabled::load_disabled_items().len(), 2, "nothing is dropped before the switch worked");
+    disabled::keep_newest();
+    let records = disabled::load_disabled_items();
+    assert_eq!(records.iter().map(|r| r.status.as_str()).collect::<Vec<_>>(), ["Svc\t2"]);
+    // Copies an older version left behind: the newer one says manual, the first one automatic.
+    let store = msm_state::disabled_store();
+    let line = |id: &str, status: &str| [id, "service", &msm_core::util::b64("Old"), &msm_core::util::b64("Machine"), &msm_core::util::b64("x"), &msm_core::util::b64("l"), &msm_core::util::b64(status)].join("\t");
+    let mut text = std::fs::read_to_string(&store).unwrap();
+    text.push_str(&format!("{}\r\n{}\r\n", line("disabled|service|1", "Old\t2"), line("disabled|service|2", "Old\t3")));
+    std::fs::write(&store, text).unwrap();
+    disabled::keep_newest();
+    assert_eq!(disabled::load_disabled_items().iter().map(|r| (r.id.as_str(), r.status.as_str())).filter(|(id, _)| id.len() < 20).collect::<Vec<_>>(), [("disabled|service|2", "Old\t2")]);
+    add("Other\t3");
+    assert_eq!(disabled::load_disabled_items().len(), 3);
+}
+
+#[test]
+fn an_enabled_app_is_forgotten_with_everything_it_was_known_by() {
+    use msm_state::disabled_apps;
+    let _f = Fixture::new("apps");
+    disabled_apps::add(&["path:a".into(), "name:app".into()], "App");
+    disabled_apps::add(&["path:old".into()], "App  \u{00B7}  startup\\app.cmd");
+    disabled_apps::add(&["path:b".into()], "Other");
+    disabled_apps::remove(&["path:unknown".into()]);
+    assert_eq!(disabled_apps::load().len(), 4);
+    disabled_apps::remove(&["name:app".into()]);
+    assert_eq!(disabled_apps::load().into_iter().map(|(key, _)| key).collect::<Vec<_>>(), ["path:b"]);
 }
 
 #[test]

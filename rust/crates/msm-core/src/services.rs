@@ -247,3 +247,14 @@ pub fn audit_services_native(raw: &mut Vec<StartupItem>, drivers: bool) {
         let _ = CloseServiceHandle(manager);
     }
 }
+
+/// Is this driver hooked into a device class (keyboard, disk, display...)? Such a device stops working
+/// when its filter driver is switched off.
+pub fn is_device_filter(driver: &str) -> bool {
+    const CLASSES: &str = r"SYSTEM\CurrentControlSet\Control\Class";
+    let Some(classes) = open_subkey(RegRoot::LocalMachine, CLASSES, RegView::Default) else { return true };
+    classes.subkey_names().iter().any(|class| {
+        let Some(key) = open_subkey(RegRoot::LocalMachine, &format!("{}\\{}", CLASSES, class), RegView::Default) else { return false };
+        ["UpperFilters", "LowerFilters"].iter().any(|list| matches!(key.value(list), Some((_, RegValue::MultiString(names))) if names.iter().any(|n| n.eq_ignore_ascii_case(driver))))
+    })
+}

@@ -4,6 +4,7 @@ use crate::StoreSnapshotVec;
 use msm_core::model::StartupItem;
 use msm_core::reg::*;
 use msm_core::util::{b64, eq_ci, q, unb64};
+use crate::probe;
 use msm_state::{disabled, enabled, protected_disabled, protected_quiet, store};
 
 /// C# `EnsureMutationAuthorized` — fail closed on every blocked route.
@@ -28,14 +29,57 @@ pub fn ensure_mutation_authorized(item: &StartupItem, expert_confirmed: bool) ->
     Ok(())
 }
 
-/// A disabled route is re-listed as a different (disabled) row. Protect THAT row so the boot
-/// reconcile and the 5-minute guard switch it off again if a program puts it back.
-fn protect_disabled_twin(before: &StartupItem) {
-    let twins: Vec<StartupItem> = msm_core::scan::scan_all().into_iter()
-        .filter(|x| !x.enabled && x.name.eq_ignore_ascii_case(&before.name) && x.source == before.source)
-        .collect();
-    if twins.is_empty() { protected_disabled::protect(before); }
-    for t in &twins { protected_disabled::protect(t); }
+/// Switch one route and record what the user wants, as one step. `Ok` means Windows agrees.
+fn switch(item: &StartupItem, on: bool) -> Result<(), String> {
+    if on {
+        if let Some(target) = restore_target(item)? {
+            enable_core(&target)?;
+            protected_disabled::unprotect(&target);
+        }
+        protected_disabled::unprotect(item);
+    } else {
+        force_off(item)?;
+        enabled::remove_item(item);
+        crate::guard::keep_off(item);
+    }
+    Ok(())
+}
+
+/// Switch a route off and check it. A file in use or a program writing at the same moment gets a few
+/// quick retries; an entry Windows will not let go of is switched off by Windows' own flag instead.
+pub(crate) fn force_off(item: &StartupItem) -> Result<(), String> {
+    let mut last = String::new();
+    for attempt in 0..4u64 {
+        std::thread::sleep(std::time::Duration::from_millis(120 * attempt));
+        let before = probe::is_off(item);
+        if before == Some(true) { return Ok(()); }
+        match disable_core(item) {
+            Ok(()) if probe::is_off(item) != Some(false) => { disabled::keep_newest(); return Ok(()); }
+            Ok(()) => last = "Windows still reports it as on".into(),
+            Err(error) => last = error,
+        }
+        if before.is_none() { break; }
+    }
+    match probe::Flag::for_route(item) {
+        Some(flag) => flag.set(false).map_err(|error| format!("{} ({})", last, error)),
+        None => Err(last),
+    }
+}
+
+/// What to enable for a route the caller may know by its live id, by an old record or by the current one.
+/// `None`: it is on already.
+fn restore_target(item: &StartupItem) -> Result<Option<StartupItem>, String> {
+    let lower = item.id.to_lowercase();
+    if ["task|", "packaged|", "legacy|", "staleapproval|"].iter().any(|p| lower.starts_with(p)) || !item.approval_root.trim().is_empty() {
+        return Ok(Some(item.clone()));
+    }
+    if let Some(record) = probe::record_of(item) { return Ok(Some(record)); }
+    if let Some(flag) = probe::Flag::for_route(&probe::live_route(item).unwrap_or_else(|| item.clone())) {
+        if flag.is_off() { flag.set(true)?; }
+    }
+    if probe::is_off(item) == Some(false) { return Ok(None); }
+    if lower.starts_with("disabled|") { return Ok(Some(item.clone())); }
+    Err(format!("Unsupported disabled item: {}. Nothing was saved when it went away, so there is nothing to bring back.", item.id))
 }
 
 pub fn disable(item: &StartupItem) -> Result<(), String> {
@@ -47,7 +91,7 @@ pub fn disable_expert(item: &StartupItem, expert_confirmed: bool) -> Result<(), 
         ensure_mutation_authorized(item, expert_confirmed)?;
     }
     let owned = item.clone();
-    msm_state::coordinator::run(move || execute_with_snapshot("Disable", &owned, || { let r = disable_core(&owned); if r.is_ok() { protect_disabled_twin(&owned); } r }))?
+    msm_state::coordinator::run(move || execute_with_snapshot("Disable", &owned, || switch(&owned, false)))?
 }
 
 pub fn enable(item: &StartupItem) -> Result<(), String> {
@@ -59,7 +103,7 @@ pub fn enable_expert(item: &StartupItem, expert_confirmed: bool) -> Result<(), S
         ensure_mutation_authorized(item, expert_confirmed)?;
     }
     let owned = item.clone();
-    msm_state::coordinator::run(move || execute_with_snapshot("Enable", &owned, || enable_core(&owned)))?
+    msm_state::coordinator::run(move || execute_with_snapshot("Enable", &owned, || switch(&owned, true)))?
 }
 
 /// `disable_forced` / `enable_forced` — the user's no-exceptions control law: the
@@ -74,17 +118,24 @@ fn lifted(item: &StartupItem) -> StartupItem {
     free.mutation_reason.clear();
     free.requires_expert_confirmation = false;
     free.requires_elevation = false;
+    // The flag may have changed since the scan: work from its live bytes.
+    if let Some(flag) = probe::Flag::of_item(item) { free.approval_data = flag.bytes(); }
     free
 }
 
 pub fn disable_forced(item: &StartupItem) -> Result<(), String> {
-    let owned = lifted(item);
-    msm_state::coordinator::run(move || execute_with_snapshot("Disable", &owned, || { let r = disable_core(&owned); if r.is_ok() { protect_disabled_twin(&owned); } r }))?
+    if item.id.starts_with("wmi|") && item.approval_root.trim().is_empty() {
+        // Only a mirror: switch off what it mirrors. Nothing found means the entry is gone already.
+        return probe::natives_of_mirror(item).iter().try_for_each(disable_forced);
+    }
+    // A disabled record whose entry came back: switch the entry off, not the record.
+    let owned = lifted(&if item.id.starts_with("disabled|") { probe::live_route(item).unwrap_or_else(|| item.clone()) } else { item.clone() });
+    msm_state::coordinator::run(move || execute_with_snapshot("Disable", &owned, || switch(&owned, false)))?
 }
 
 pub fn enable_forced(item: &StartupItem) -> Result<(), String> {
     let owned = lifted(item);
-    msm_state::coordinator::run(move || execute_with_snapshot("Enable", &owned, || enable_core(&owned)))?
+    msm_state::coordinator::run(move || execute_with_snapshot("Enable", &owned, || switch(&owned, true)))?
 }
 
 /// Forced bulk variant used by the app-level verb on grouped rows.
@@ -100,7 +151,7 @@ pub fn set_all_routes_enabled_forced(routes: &[StartupItem], enabled_state: bool
                 item_enabled: item.enabled,
                 approval_data: item.approval_data.clone(),
             };
-            let result = if enabled_state { enable_core(item) } else { disable_core(item) };
+            let result = switch(item, enabled_state);
             crate::audit::record(if enabled_state { "Enable" } else { "Disable" }, item, &crate::audit::stage_text(&result, None));
             match result {
                 Ok(()) => applied.push((item.clone(), snapshots)),
@@ -361,10 +412,11 @@ fn capture_source(item: &StartupItem, operation: &str) -> SourceSnapshot {
                 snap.root = Some(root);
                 snap.view = RegView::parse(if item.registry_view.is_empty() { native_registry_view().label() } else { &item.registry_view });
                 snap.sub_key = unb64(parts[3]);
-                snap.value_name = unb64(parts[4]);
-                let original = read_registry_value_state(root, &snap.sub_key, &snap.value_name, snap.view);
-                snap.exact = Some((original, RegistryValueState::missing()));
-                snap.kind = "registry";
+                snap.value_name = unb64(parts[4]).split('#').next().unwrap_or("").to_string();
+                if !switched_by_key(parts[1], &snap.sub_key) {
+                    snap.plain = Some(read_registry_value_state(root, &snap.sub_key, &snap.value_name, snap.view));
+                    snap.kind = "registry";
+                }
             }
         }
         return snap;
@@ -385,7 +437,7 @@ fn capture_advanced_source(item: &StartupItem, snap: &mut SourceSnapshot) {
         snap.sub_key = unb64(parts[3]);
         snap.value_name = unb64(parts[4]);
         let original = read_registry_value_state(root, &snap.sub_key, &snap.value_name, snap.view);
-        if let Some(after) = build_winlogon_removal(&original, parts[5].parse().unwrap_or(0), &item.command) {
+        if let Some((_, after)) = locate_winlogon(&original, parts[5].parse().unwrap_or(0), &item.command) {
             snap.exact = Some((original, after));
             snap.kind = "registry";
         }
@@ -398,7 +450,7 @@ fn capture_advanced_source(item: &StartupItem, snap: &mut SourceSnapshot) {
         snap.sub_key = unb64(parts[2]);
         snap.value_name = unb64(parts[3]);
         let original = read_registry_value_state(root, &snap.sub_key, &snap.value_name, snap.view);
-        if let Some(after) = build_multi_string_removal(&original, parts[4].parse().unwrap_or(0), &item.command) {
+        if let Some((_, after)) = locate_multi_string(&original, parts[4].parse().unwrap_or(0), &item.command) {
             snap.exact = Some((original, after));
             snap.kind = "registry";
         }
@@ -437,6 +489,18 @@ pub fn build_winlogon_removal(before: &RegistryValueState, index: usize, expecte
     remaining.remove(index);
     Some(RegistryValueState::build(true, before.kind(), Some(&RegValue::Str(remaining.join(","))))
         .normalized(before.kind()))
+}
+
+/// The component by its text, at its listed position first: positions move when a neighbour goes.
+pub fn locate_winlogon(before: &RegistryValueState, index: usize, expected: &str) -> Option<(usize, RegistryValueState)> {
+    let count = msm_core::scan_registry::try_split_winlogon_components(&before.payload)?.len();
+    std::iter::once(index).chain(0..count).find_map(|i| build_winlogon_removal(before, i, expected).map(|after| (i, after)))
+}
+
+/// Same, for a list value.
+pub fn locate_multi_string(before: &RegistryValueState, index: usize, expected: &str) -> Option<(usize, RegistryValueState)> {
+    let count = serde_json::from_str::<Vec<String>>(&before.payload).ok()?.len();
+    std::iter::once(index).chain(0..count).find_map(|i| build_multi_string_removal(before, i, expected).map(|after| (i, after)))
 }
 
 /// C# `BuildIndexedMultiStringRemovalPlan`.
@@ -609,11 +673,8 @@ pub fn disable_core(item: &StartupItem) -> Result<(), String> {
         // Orphan StartupApproved metadata: no launch route exists, so there is nothing to switch off.
         return Ok(());
     }
-    if !item.approval_root.trim().is_empty() {
-        let mut mutable = item.clone();
-        msm_core::approvals::set_startup_approval(&mut mutable, false)?;
-        enabled::remove_item(&mutable);
-        return Ok(());
+    if !item.approval_root.trim().is_empty() && !lower.starts_with("packaged|") {
+        return probe::Flag::of_item(item).ok_or("Startup approval metadata is incomplete")?.set(false);
     }
     if lower.starts_with("packaged|") {
         let mut mutable = item.clone();
@@ -659,6 +720,9 @@ pub fn disable_core(item: &StartupItem) -> Result<(), String> {
     if lower.starts_with("winsock|") {
         return disable_winsock(item);
     }
+    if lower.starts_with("gpscript|") {
+        return disable_policy_script(item);
+    }
     Err(unsupported_message(item))
 }
 
@@ -682,12 +746,11 @@ pub fn enable_core(item: &StartupItem) -> Result<(), String> {
     if lower.starts_with("staleapproval|") {
         return Err("Enable failed at stage StartupApproved metadata: this entry is leftover Windows approval metadata with no startup command behind it, so there is nothing to switch on.".into());
     }
-    if !item.approval_root.trim().is_empty() {
-        let mut mutable = item.clone();
-        msm_core::approvals::set_startup_approval(&mut mutable, true)?;
-        enabled::remove_item_for_upsert(&mutable);
-        upsert_item_checked(&mutable)?;
-        protected_disabled::unprotect(&mutable);
+    if !item.approval_root.trim().is_empty() && !lower.starts_with("packaged|") {
+        probe::Flag::of_item(item).ok_or("Startup approval metadata is incomplete")?.set(true)?;
+        enabled::remove_item_for_upsert(item);
+        // Remembering what it launches is a convenience for the boot repair, never a reason to stay off.
+        let _ = upsert_item_checked(item);
         return Ok(());
     }
     if lower.starts_with("packaged|") {
@@ -721,11 +784,9 @@ pub fn enable_core(item: &StartupItem) -> Result<(), String> {
     }
     if lower.starts_with("task|") {
         task_change_with_system_fallback(&item.location, "Enable")?;
-        upsert_item_checked(item)?;
-        protected_disabled::unprotect(item);
-        if lower.starts_with("task|") && msm_core::quiet_plan::is_quiet_launch(&item.command, &item.location) && !item.location.trim().is_empty() {
-            let (target, arguments) = resolve_launch_target_or_fail(item)?;
-            if !target.trim().is_empty() {
+        let _ = upsert_item_checked(item);
+        if msm_core::quiet_plan::is_quiet_launch(&item.command, &item.location) && !item.location.trim().is_empty() {
+            if let Ok((target, arguments)) = resolve_launch_target_or_fail(item) {
                 protected_quiet::protect_task(&item.location, &target, &arguments);
             }
         }
@@ -897,7 +958,7 @@ fn disable_winlogon(item: &StartupItem) -> Result<(), String> {
     let Some(root) = RegRoot::parse(&root_name) else { return Err("unsupported root".into()) };
     let view = RegView::parse(view_label);
     let before = read_registry_value_state(root, &sub_key, &value_name, view);
-    let Some(after) = build_winlogon_removal(&before, index, &item.command) else {
+    let Some((index, after)) = locate_winlogon(&before, index, &item.command) else {
         return Err("Winlogon component changed externally; refusing to remove another component".into());
     };
     let record = disabled::AdvancedDisabledState {
@@ -926,7 +987,7 @@ fn disable_advanced_multi(item: &StartupItem) -> Result<(), String> {
     let Some(root) = RegRoot::parse(&root_name) else { return Err("unsupported root".into()) };
     let view = RegView::parse(&view_label);
     let before = read_registry_value_state(root, &sub_key, &value_name, view);
-    let Some(after) = build_multi_string_removal(&before, index, &item.command) else {
+    let Some((index, after)) = locate_multi_string(&before, index, &item.command) else {
         return Err("Advanced startup component changed externally; refusing to remove another component".into());
     };
     let record = disabled::AdvancedDisabledState {
@@ -944,38 +1005,94 @@ fn disable_advanced_multi(item: &StartupItem) -> Result<(), String> {
     Ok(())
 }
 
+/// Some registrations are switched by the key itself: Windows loads whatever class id it finds there.
+pub(crate) fn switched_by_key(kind: &str, sub_key: &str) -> bool {
+    matches!(kind, "ie-bho" | "sign-in-class")
+        || (kind == "subkey-default" && sub_key.rsplit('\\').next().is_some_and(|leaf| leaf.starts_with('{')))
+}
+
+/// A separated list without the part that launches `command`: the raw part and the shorter list.
+pub(crate) fn list_without(value: &RegistryValueState, command: &str) -> Option<(String, RegistryValueState)> {
+    let (mut parts, separator): (Vec<String>, &str) = if value.kind() == RegKind::MultiString {
+        (serde_json::from_str(&value.payload).ok()?, "")
+    } else {
+        let separator = [",", ";", "\n"].into_iter().find(|s| value.payload.contains(s)).unwrap_or(",");
+        (value.payload.split(separator).map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect(), separator)
+    };
+    let at = parts.iter().position(|part| msm_core::paths::expand_system_module_path(part).trim().eq_ignore_ascii_case(command.trim()))?;
+    let part = parts.remove(at);
+    Some((part, list_state(value.kind(), parts, separator)))
+}
+
+fn list_state(kind: RegKind, parts: Vec<String>, separator: &str) -> RegistryValueState {
+    let value = if kind == RegKind::MultiString { RegValue::MultiString(parts) } else { RegValue::Str(parts.join(separator)) };
+    RegistryValueState::build(true, kind, Some(&value))
+}
+
 fn disable_extension(item: &StartupItem) -> Result<(), String> {
     let parts: Vec<&str> = item.id.split('|').collect();
     if parts.len() < 6 { return Err("Malformed extension startup identity".into()) }
     let kind = parts[1];
-    let root_name = unb64(parts[2]);
-    let sub_key = unb64(parts[3]);
-    let value_name = unb64(parts[4]);
-    let view_label = if item.registry_view.is_empty() { native_registry_view().label().to_string() } else { item.registry_view.clone() };
-    if !msm_core::scan_extensions::extension_disable_surface(Some(kind), &root_name, &sub_key, &value_name, &item.source) {
-        return Err("This extension point is read-only; it is outside the reversible single-value surface".into());
-    }
+    let (root_name, sub_key, listed_name) = (unb64(parts[2]), unb64(parts[3]), unb64(parts[4]));
+    let stored_view = unb64(parts[5]);
+    let view_label = if stored_view.is_empty() { native_registry_view().label().to_string() } else { stored_view };
     let Some(root) = RegRoot::parse(&root_name) else { return Err("unsupported root".into()) };
     let view = RegView::parse(&view_label);
-    let before = read_registry_value_state(root, &sub_key, &value_name, view);
-    if !before.exists {
-        return Err("Registry startup value changed after scanning; refresh before changing it".into());
-    }
-    // A service start type is never deleted: Disabled (4) is the real, reversible off state.
-    let after = if kind == "service-dependency" { RegistryValueState::build(true, msm_core::reg::RegKind::DWord, Some(&msm_core::reg::RegValue::DWord(4))) } else { RegistryValueState::missing() };
+    let value_name = listed_name.split('#').next().unwrap_or("").to_string();
+    let by_key = switched_by_key(kind, &sub_key);
+    let before = if by_key { RegistryValueState::missing() } else { read_registry_value_state(root, &sub_key, &value_name, view) };
+    let dword = |v: u32| RegistryValueState::build(true, RegKind::DWord, Some(&RegValue::DWord(v)));
+    let mut route = "extension";
+    let after = match kind {
+        // These have an off state of their own, so nothing is deleted.
+        "service-dependency" => dword(4),
+        "credential-provider" => dword(1),
+        "winsock-namespace" => dword(0),
+        _ if by_key => { route = "key"; RegistryValueState::missing() }
+        _ if listed_name.contains('#') => {
+            route = "list";
+            list_without(&before, &item.command).ok_or("This part is no longer in the list")?.1
+        }
+        _ => RegistryValueState::missing(),
+    };
     let record = disabled::AdvancedDisabledState {
-        version: 1, route_type: "extension".into(), source: item.source.clone(),
+        version: 1, route_type: format!("{}:{}", route, kind), source: item.source.clone(),
         root_name: root_name.clone(), sub_key: sub_key.clone(), value_name: value_name.clone(),
         registry_view: view_label.clone(), original_index: -1, component: item.command.clone(),
         before: before.clone(), after: after.clone(), guard_value_name: String::new(), guard_before: None,
         requires_expert_confirmation: item.requires_expert_confirmation, requires_reboot: item.requires_reboot,
     };
     let disabled_id = disabled::add("advanced", &item.name, &item.scope, &item.command, &item.location, &disabled::encode_advanced(&record));
-    if let Err(e) = write_registry_value_state_exact(root, &sub_key, &value_name, view, &before, &after) {
-        disabled::remove(&disabled_id);
-        return Err(e);
+    let result = if by_key { park(root, &sub_key, view, true) } else { write_registry_value_state_exact(root, &sub_key, &value_name, view, &before, &after) };
+    result.inspect_err(|_| disabled::remove(&disabled_id))
+}
+
+/// Rename a registration key away from, or back to, the name Windows looks for.
+fn park(root: RegRoot, sub_key: &str, view: RegView, off: bool) -> Result<(), String> {
+    let (parent, leaf) = sub_key.rsplit_once('\\').ok_or("Malformed registration key")?;
+    let parked = format!("{}{}", PARKED, leaf);
+    let (from, to) = if off { (leaf, parked.as_str()) } else { (parked.as_str(), leaf) };
+    if open_subkey(root, &format!("{}\\{}", parent, to), view).is_some() {
+        // Left from an earlier round. The copy Windows uses now is the current one.
+        let _ = rename_subkey(root, parent, to, &format!("{}{}-{}", PARKED, leaf, now_ticks()), view);
     }
-    Ok(())
+    rename_subkey(root, parent, from, to, view)
+}
+
+/// A Group Policy script starts from the `Script` value of its key.
+fn disable_policy_script(item: &StartupItem) -> Result<(), String> {
+    let parts: Vec<&str> = item.id.split('|').collect();
+    if parts.len() < 3 { return Err("Malformed Group Policy script identity".into()) }
+    let (root_name, sub_key) = (unb64(parts[1]), unb64(parts[2]));
+    let Some(root) = RegRoot::parse(&root_name) else { return Err("unsupported root".into()) };
+    let (before, after) = (read_registry_value_state(root, &sub_key, "Script", RegView::Default), RegistryValueState::missing());
+    let record = disabled::AdvancedDisabledState {
+        version: 1, route_type: "gpscript".into(), source: item.source.clone(), root_name, sub_key: sub_key.clone(), value_name: "Script".into(),
+        registry_view: String::new(), original_index: -1, component: item.command.clone(), before: before.clone(), after: after.clone(),
+        guard_value_name: String::new(), guard_before: None, requires_expert_confirmation: true, requires_reboot: false,
+    };
+    let disabled_id = disabled::add("advanced", &item.name, &item.scope, &item.command, &item.location, &disabled::encode_advanced(&record));
+    write_registry_value_state_exact(root, &sub_key, "Script", RegView::Default, &before, &after).inspect_err(|_| disabled::remove(&disabled_id))
 }
 
 fn disable_appinit(item: &StartupItem) -> Result<(), String> {
@@ -1014,16 +1131,62 @@ fn disable_appinit(item: &StartupItem) -> Result<(), String> {
     result
 }
 
+/// `current` with the recorded component back at its place. `None` for a value that is not a list, or that has it already.
+fn insert_component(current: &RegistryValueState, record: &disabled::AdvancedDisabledState) -> Option<RegistryValueState> {
+    let at = |len: usize| (record.original_index.max(0) as usize).min(len);
+    match record.route_type.as_str() {
+        "winlogon" if locate_winlogon(current, 0, &record.component).is_none() => {
+            let mut parts = if current.exists { msm_core::scan_registry::try_split_winlogon_components(&current.payload)? } else { Vec::new() };
+            parts.retain(|part| !part.trim().is_empty());
+            parts.insert(at(parts.len()), record.component.clone());
+            Some(RegistryValueState::build(true, record.before.kind(), Some(&RegValue::Str(parts.join(",")))))
+        }
+        "advanced" if locate_multi_string(current, 0, &record.component).is_none() => {
+            let mut parts: Vec<String> = if current.exists { serde_json::from_str(&current.payload).ok()? } else { Vec::new() };
+            parts.insert(at(parts.len()), record.component.clone());
+            Some(RegistryValueState::build(true, RegKind::MultiString, Some(&RegValue::MultiString(parts))))
+        }
+        route if route.starts_with("list:") && list_without(current, &record.component).is_none() => {
+            let (part, _) = list_without(&record.before, &record.component)?;
+            let multi = record.before.kind() == RegKind::MultiString;
+            let separator = [",", ";", "\n"].into_iter().find(|s| !multi && record.before.payload.contains(s)).unwrap_or(",");
+            let mut parts: Vec<String> = if !current.exists { Vec::new() } else if multi { serde_json::from_str(&current.payload).ok()? }
+                else { current.payload.split(separator).map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect() };
+            parts.push(part);
+            Some(list_state(record.before.kind(), parts, separator))
+        }
+        _ => None,
+    }
+}
+
 fn restore_advanced(item: &StartupItem) -> Result<(), String> {
     let record = disabled::decode_advanced(&item.status)?;
     let Some(root) = RegRoot::parse(&record.root_name) else { return Err("unsupported root".into()) };
     let view = RegView::parse(&record.registry_view);
+    if record.route_type.starts_with("key:") {
+        if open_subkey(root, &record.sub_key, view).is_none() { park(root, &record.sub_key, view, false)?; }
+        disabled::remove(&item.id);
+        return Ok(());
+    }
     if let (Some(guard), name) = (&record.guard_before, record.guard_value_name.as_str()) {
         if !name.is_empty() {
             let current_guard = read_registry_value_state(root, &record.sub_key, name, view);
             if !registry_value_state_equals(&current_guard, guard) {
                 return Err("A guarded registry value changed externally; refusing to restore over it".into());
             }
+        }
+    }
+    let current = read_registry_value_state(root, &record.sub_key, &record.value_name, view);
+    if !registry_value_state_equals(&current, &record.after) {
+        // The value changed since: put only this component back, or accept that the entry is there already.
+        if let Some(with) = insert_component(&current, &record) {
+            write_registry_value_state_exact(root, &record.sub_key, &record.value_name, view, &current, &with)?;
+            disabled::remove(&item.id);
+            return Ok(());
+        }
+        if probe::is_off(item) == Some(false) {
+            disabled::remove(&item.id);
+            return Ok(());
         }
     }
     write_registry_value_state_exact(root, &record.sub_key, &record.value_name, view, &record.after, &record.before)?;
@@ -1048,20 +1211,15 @@ fn disable_registry(item: &StartupItem) -> Result<(), String> {
     };
     let Some(root) = RegRoot::parse(&root_name) else { return Err("unsupported root".into()) };
     let view = RegView::parse(&view_label);
-    let Some(handle) = open_subkey_write(root, &sub_key, view) else {
-        return Err(format!("Registry startup key missing: {}", sub_key));
-    };
-    let Some((kind, value)) = handle.value(&name) else {
+    let Some((kind, value)) = open_subkey(root, &sub_key, view).and_then(|key| key.value(&name)) else {
         return Err(format!("Registry startup value missing: {}", name));
     };
     let payload = value.serialize();
     let metadata = format!("{}\t{}\t{}\t{}\t{}\t{}\t{}", root.name(), sub_key, name, kind.as_str(), item.source, b64(&payload), view_label);
     let disabled_id = disabled::add("reg", &item.name, scope, &item.command, &item.location, &metadata);
-    if !handle.delete_value(&name) {
-        disabled::remove(&disabled_id);
-        return Err(format!("Registry value delete failed: {}", name));
-    }
-    Ok(())
+    let before = read_registry_value_state(root, &sub_key, &name, view);
+    write_registry_value_state_exact(root, &sub_key, &name, view, &before, &RegistryValueState::missing())
+        .inspect_err(|_| disabled::remove(&disabled_id))
 }
 
 fn restore_registry(item: &StartupItem) -> Result<(), String> {
@@ -1133,7 +1291,8 @@ fn restore_active_setup(item: &StartupItem) -> Result<(), String> {
         return Err(format!("Could not open the registry startup key: {}", meta[1]));
     };
     if handle.value_names().iter().any(|n| n.eq_ignore_ascii_case(meta[2])) {
-        return Err("Active Setup StubPath was recreated externally; refusing to overwrite it".into());
+        disabled::remove(&item.id);
+        return Ok(());
     }
     if !handle.set_value(meta[2], kind, &restored) {
         return Err("Active Setup restore write failed".into());
@@ -1148,7 +1307,19 @@ fn disable_startup_folder(item: &StartupItem) -> Result<(), String> {
     let file_name = source.rsplit('\\').next().unwrap_or("startup-file");
     let dest = msm_state::disabled_startup_folder().join(format!("{}.{}.disabled", file_name, now_ticks()));
     let disabled_id = disabled::add("folder", &item.name, &item.scope, &dest.to_string_lossy(), &item.location, source);
-    if let Err(e) = std::fs::rename(source, &dest) {
+    // The state folder can sit on another drive, where a rename is refused.
+    let moved = std::fs::rename(source, &dest).or_else(|e| {
+        std::fs::copy(source, &dest).and_then(|_| {
+            if let Ok(meta) = std::fs::metadata(source) {
+                let mut permissions = meta.permissions();
+                #[allow(clippy::permissions_set_readonly_false)]
+                permissions.set_readonly(false);
+                let _ = std::fs::set_permissions(source, permissions);
+            }
+            std::fs::remove_file(source)
+        }).map_err(|_| { let _ = std::fs::remove_file(&dest); e })
+    });
+    if let Err(e) = moved {
         disabled::remove(&disabled_id);
         return Err(format!("Startup folder move failed: {}", e));
     }
@@ -1159,12 +1330,16 @@ fn restore_startup_folder(item: &StartupItem) -> Result<(), String> {
     let original = &item.status;
     let disabled_path = &item.command;
     if std::path::Path::new(original).exists() {
-        return Err(format!("A startup file now exists at the restore location; refusing to overwrite it: {}", original));
+        // The program put its own file back: the entry is on, and nothing is overwritten.
+        disabled::remove(&item.id);
+        return Ok(());
     }
     if let Some(parent) = std::path::Path::new(original).parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    std::fs::rename(disabled_path, original).map_err(|e| format!("Startup folder restore failed: {}", e))?;
+    std::fs::rename(disabled_path, original)
+        .or_else(|e| std::fs::copy(disabled_path, original).and_then(|_| std::fs::remove_file(disabled_path)).map_err(|_| e))
+        .map_err(|e| format!("Startup folder restore failed: {}", e))?;
     disabled::remove(&item.id);
     Ok(())
 }
@@ -1176,8 +1351,8 @@ fn disable_service_or_driver(item: &StartupItem, kind: &str) -> Result<(), Strin
         return Err(format!("Could not read the exact startup type for service {}; nothing was changed", name));
     }
     let disabled_id = disabled::add(kind, &item.name, &item.scope, &item.command, &item.location, &format!("{}\t{}", name, original_start));
-    // Demand start (3) keeps the service usable on demand; a hard 4 would make it unstartable.
-    if let Err(e) = msm_core::services::set_service_start_value(&name, 3) {
+    // Disabled (4), not "on demand" (3): Windows still starts an on-demand service by a trigger or for another program.
+    if let Err(e) = msm_core::services::set_service_start_value(&name, 4) {
         disabled::remove(&disabled_id);
         return Err(e);
     }
@@ -1198,7 +1373,9 @@ fn restore_service_or_driver(item: &StartupItem) -> Result<(), String> {
         return Ok(());
     }
     if current != 3 && current != 4 {
-        return Err(format!("Service startup type changed externally; refusing to overwrite it (current={})", current));
+        // Something else switched it on with another start type: it is on, keep that.
+        disabled::remove(&item.id);
+        return Ok(());
     }
     msm_core::services::set_service_start_value(meta[0], start as i32)?;
     disabled::remove(&item.id);
@@ -1311,6 +1488,13 @@ pub fn set_routes_best_effort(routes: &[StartupItem], enabled_state: bool) -> (u
     (applied, failures)
 }
 
+/// Undo a toggle. `routes` are as they were listed before it; `now_enabled` is what the toggle did.
+pub fn undo_toggle(routes: &[StartupItem], now_enabled: bool) -> (usize, Vec<String>) {
+    let mut before = routes.to_vec();
+    before.iter_mut().for_each(|route| route.enabled = now_enabled);
+    set_routes_best_effort(&before, !now_enabled)
+}
+
 pub fn disable_all_routes(routes: &[StartupItem], expert_confirmed: bool) -> Result<usize, String> {
     set_all_routes_enabled(routes, false, expert_confirmed)
 }
@@ -1351,7 +1535,7 @@ fn set_all_routes_enabled(routes: &[StartupItem], enabled_state: bool, expert_co
                 item_enabled: item.enabled,
                 approval_data: item.approval_data.clone(),
             };
-            let result = if enabled_state { enable_core(item) } else { disable_core(item) };
+            let result = switch(item, enabled_state);
             crate::audit::record(if enabled_state { "Enable" } else { "Disable" }, item, &crate::audit::stage_text(&result, None));
             match result {
                 Ok(()) => applied.push((item.clone(), snapshots)),

@@ -26,9 +26,9 @@ fn need(args: &[String]) -> Need {
     match first.to_lowercase().as_str() {
         // The boot agent never raises a prompt at sign-in; without silent consent it stays unelevated.
         "--agent" | "--start-in-tray" => Need::SilentWindow,
-        "start" | "rm" | "remove" | "--set-enabled" | "--set-app-enabled" | "--add-startup" | "--add-from-path"
+        "start" | "rm" | "remove" | "disable" | "enable" | "--set-enabled" | "--set-app-enabled" | "--add-startup" | "--add-from-path"
         | "--edit-startup" | "--remove-task" | "--toggle-popup" | "--purge" | "--hidden-restore" | "--register-agent"
-        | "--repair-rules" | "--protect-disabled" | "--enforce-disabled" | "--enforce-quiet" | "--enforce-enabled"
+        | "--repair-rules" | "--verify-switches" | "--protect-disabled" | "--enforce-disabled" | "--enforce-quiet" | "--enforce-enabled"
         | "--reconcile-managed-startups" => Need::SilentCommand,
         _ => Need::Never,
     }

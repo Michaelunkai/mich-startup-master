@@ -1,5 +1,6 @@
-//! `StartupChangeMonitor` — near-real-time refresh: registry notifications,
-//! Startup-folder and Task-catalog watchers; 1s coalesce, 5s throttle.
+//! `StartupChangeMonitor` — real-time refresh: registry notifications, Startup-folder and Task-catalog
+//! watchers, and a cheap fingerprint of every place something can start from. A notification first runs
+//! the guard, then a scan when the fingerprint really changed.
 
 use msm_core::reg::{open_subkey, RegRoot, RegView};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,10 +13,12 @@ use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 pub const COALESCE_MILLISECONDS: u64 = 1000;
 pub const MINIMUM_FIRE_MILLISECONDS: u64 = 5000;
 pub const BACKSTOP_MILLISECONDS: u64 = 15000;
-/// Nobody is looking: a full scan costs seconds of CPU, so changes are collected and scanned rarely.
-/// Opening the window scans at once.
-pub const IDLE_MINIMUM_FIRE_MILLISECONDS: u64 = 5 * 60 * 1000;
+/// Nobody is looking: a full scan costs seconds of CPU, so it runs only after a real change (the
+/// fingerprint moved), and a program that keeps changing things does not get one for every change.
+pub const IDLE_MINIMUM_FIRE_MILLISECONDS: u64 = 10_000;
 pub const IDLE_BACKSTOP_MILLISECONDS: u64 = 30 * 60 * 1000;
+/// Not every place can notify (services, keys that do not exist yet): the fingerprint looks this often anyway.
+pub const FINGERPRINT_MILLISECONDS: u64 = 30_000;
 
 static IDLE: AtomicBool = AtomicBool::new(false);
 
@@ -28,10 +31,11 @@ fn pace(idle: bool) -> (u64, u64) {
 }
 
 const REG_NOTIFY_LAST_SET: u32 = 0x0000_0004;
-const REG_NOTIFY_NAME: u32 = 0x0000_0008;
+const REG_NOTIFY_NAME: u32 = 0x0000_0001;
 
 pub struct StartupChangeMonitor {
     changed: Arc<dyn Fn() + Send + Sync + 'static>,
+    guard: Option<Arc<dyn Fn() + Send + Sync + 'static>>,
     poke_state: Arc<PokeState>,
     stopped: Arc<AtomicBool>,
     threads: std::sync::Mutex<Vec<std::thread::JoinHandle<()>>>,
@@ -39,16 +43,32 @@ pub struct StartupChangeMonitor {
 
 struct PokeState {
     queued: std::sync::Mutex<Option<std::time::Instant>>,
+    /// Something moved since the guard last looked.
+    unguarded: AtomicBool,
+}
+
+impl PokeState {
+    fn mark(&self) {
+        *self.queued.lock().unwrap() = Some(std::time::Instant::now());
+        self.unguarded.store(true, Ordering::SeqCst);
+    }
 }
 
 impl StartupChangeMonitor {
     pub fn new(changed: impl Fn() + Send + Sync + 'static) -> StartupChangeMonitor {
         StartupChangeMonitor {
             changed: Arc::new(changed),
-            poke_state: Arc::new(PokeState { queued: std::sync::Mutex::new(None) }),
+            guard: None,
+            poke_state: Arc::new(PokeState { queued: std::sync::Mutex::new(None), unguarded: AtomicBool::new(false) }),
             stopped: Arc::new(AtomicBool::new(false)),
             threads: std::sync::Mutex::new(Vec::new()),
         }
+    }
+
+    /// Runs within a second of any change, before the scan: it switches off what must stay off.
+    pub fn with_guard(mut self, guard: impl Fn() + Send + Sync + 'static) -> StartupChangeMonitor {
+        self.guard = Some(Arc::new(guard));
+        self
     }
 
     /// Arm every watched surface (C# `Start`): both views on HKLM, native view on HKCU.
@@ -61,6 +81,7 @@ impl StartupChangeMonitor {
             machine_keys.push(key.to_string());
         }
         machine_keys.push(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon".into());
+        machine_keys.push(r"SOFTWARE\Microsoft\Active Setup\Installed Components".into());
         for kind in STARTUP_APPROVED_KINDS {
             machine_keys.push(format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\{}", kind));
         }
@@ -68,9 +89,14 @@ impl StartupChangeMonitor {
         user_keys.push("Environment".into());
         user_keys.push(r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\SystemAppData".into());
         user_keys.push(r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages".into());
+        for key in RUN_KEY_FAMILY { machine_keys.push(key.replacen("Software\\", "Software\\WOW6432Node\\", 1)); }
+        machine_keys.push(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options".into());
+        machine_keys.push(r"SYSTEM\CurrentControlSet\Control\Lsa".into());
         for key in &machine_keys {
             self.watch_registry(RegRoot::LocalMachine, key);
         }
+        // Only services that appear or go: their values change all day long.
+        self.watch_registry_names(RegRoot::LocalMachine, r"SYSTEM\CurrentControlSet\Services");
         for key in &user_keys {
             self.watch_registry(RegRoot::CurrentUser, key);
         }
@@ -78,22 +104,36 @@ impl StartupChangeMonitor {
         self.watch_folder(&msm_core::scan_folders::common_startup_folder(), false);
         let task_catalog = format!("{}\\Tasks", msm_core::paths::system_dir());
         self.watch_folder(&task_catalog, true);
-        self.spawn_coalesce_timer();
+        self.spawn_coalesce_timer(Some(Arc::new(msm_core::fingerprint::take)), || IDLE.load(Ordering::SeqCst));
     }
 
-    fn spawn_coalesce_timer(&self) {
+    /// `fingerprint`: how to tell a real change from noise. Without one every notification counts.
+    fn spawn_coalesce_timer(&self, fingerprint: Option<Arc<dyn Fn() -> u64 + Send + Sync>>, is_idle: fn() -> bool) {
+        let guard = self.guard.clone();
         let poke_state = self.poke_state.clone();
         let changed = self.changed.clone();
         let stopped = self.stopped.clone();
         if let Ok(handle) = std::thread::Builder::new().name("change-coalesce".into()).spawn(move || {
             let mut last_fire: Option<std::time::Instant> = None;
             let mut last_check = std::time::Instant::now();
+            let mut known = fingerprint.as_ref().map(|take| take());
+            let mut last_look = std::time::Instant::now();
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(200));
                 if stopped.load(Ordering::SeqCst) {
                     return;
                 }
-                let (minimum_fire, backstop) = pace(IDLE.load(Ordering::SeqCst));
+                let idle = is_idle();
+                let (minimum_fire, backstop) = pace(idle);
+                if poke_state.unguarded.swap(false, Ordering::SeqCst) {
+                    if let Some(guard) = &guard { guard(); }
+                }
+                if let Some(take) = &fingerprint {
+                    if last_look.elapsed().as_millis() as u64 >= FINGERPRINT_MILLISECONDS {
+                        last_look = std::time::Instant::now();
+                        if known != Some(take()) { poke_state.mark(); }
+                    }
+                }
                 // Safety net: a lost OS notification can never hide a change for
                 // longer than the backstop; latch the pending marker.
                 if last_check.elapsed().as_millis() as u64 >= backstop {
@@ -109,7 +149,16 @@ impl StartupChangeMonitor {
                                 continue;
                             }
                         }
+                        // Constant noise costs one look every few seconds, not one per notification.
+                        if idle && fingerprint.is_some() && last_look.elapsed().as_millis() < 1000 { continue; }
                         *poke_state.queued.lock().unwrap() = None;
+                        if let Some(take) = &fingerprint {
+                            last_look = std::time::Instant::now();
+                            let now = take();
+                            // Hidden, and nothing that starts with Windows changed: no scan. The backstop scans anyway.
+                            if idle && known == Some(now) && last_check.elapsed().as_millis() > 1000 { continue; }
+                            known = Some(now);
+                        }
                         last_fire = Some(std::time::Instant::now());
                         changed();
                     }
@@ -121,6 +170,14 @@ impl StartupChangeMonitor {
     }
 
     fn watch_registry(&self, root: RegRoot, sub_key: &str) {
+        self.watch_key(root, sub_key, true, REG_NOTIFY_LAST_SET | REG_NOTIFY_NAME);
+    }
+
+    fn watch_registry_names(&self, root: RegRoot, sub_key: &str) {
+        self.watch_key(root, sub_key, false, REG_NOTIFY_NAME);
+    }
+
+    fn watch_key(&self, root: RegRoot, sub_key: &str, below: bool, filter: u32) {
         // Key handles stay open for the monitor lifetime (C# parity).
         let Some(handle) = open_subkey(root, sub_key, RegView::Default) else { return };
         let raw = handle.0;
@@ -131,8 +188,8 @@ impl StartupChangeMonitor {
         let raw_key = raw.0 as usize; // HKEY is a pointer; carry it as usize across threads
         let event_addr = event.0 as usize;
         let arm = move |raw_key: usize, event_addr: usize| unsafe {
-            RegNotifyChangeKeyValue(windows::Win32::System::Registry::HKEY(raw_key as *mut _), true,
-                REG_NOTIFY_FILTER(REG_NOTIFY_LAST_SET | REG_NOTIFY_NAME),
+            RegNotifyChangeKeyValue(windows::Win32::System::Registry::HKEY(raw_key as *mut _), below,
+                REG_NOTIFY_FILTER(filter),
                 Some(windows::Win32::Foundation::HANDLE(event_addr as *mut _)), true)
         };
         unsafe { arm(raw_key, event_addr) };
@@ -143,7 +200,7 @@ impl StartupChangeMonitor {
                 if stopped.load(Ordering::SeqCst) { break }
                 let result = unsafe { WaitForSingleObject(event, 2000) };
                 if result == WAIT_OBJECT_0 {
-                    *poke_state.queued.lock().unwrap() = Some(std::time::Instant::now());
+                    poke_state.mark();
                     unsafe { arm(raw_key, event_addr) };
                 }
             }
@@ -172,7 +229,7 @@ impl StartupChangeMonitor {
 
     /// Any watched surface changed (C# `Poke`).
     pub fn poke(&self) {
-        *self.poke_state.queued.lock().unwrap() = Some(std::time::Instant::now());
+        self.poke_state.mark();
     }
 }
 
@@ -245,7 +302,7 @@ fn watch_directory(path: &str, recursive: bool, stopped: &AtomicBool, poke_state
             }
             let result = unsafe { WaitForSingleObject(event, 2000) };
             if result == WAIT_OBJECT_0 {
-                *poke_state.queued.lock().unwrap() = Some(std::time::Instant::now());
+                poke_state.mark();
                 break;
             }
         }
@@ -263,7 +320,7 @@ mod coalesce_tests {
         let count = Arc::new(AtomicUsize::new(0));
         let seen = count.clone();
         let monitor = StartupChangeMonitor::new(move || { seen.fetch_add(1, Ordering::SeqCst); });
-        monitor.spawn_coalesce_timer();
+        monitor.spawn_coalesce_timer(None, || false);
         (monitor, count)
     }
 
@@ -324,7 +381,25 @@ mod coalesce_tests {
     fn a_hidden_window_scans_rarely() {
         assert_eq!(pace(false), (MINIMUM_FIRE_MILLISECONDS, BACKSTOP_MILLISECONDS));
         let (minimum, backstop) = pace(true);
-        assert!(minimum >= 60_000 && backstop >= minimum);
+        assert!(minimum >= 10_000 && backstop >= 60_000 * 10);
+    }
+
+    #[test]
+    fn the_guard_runs_at_once_and_noise_causes_no_scan_while_hidden() {
+        use std::sync::atomic::AtomicU64;
+        let (scans, guards, print) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicU64::new(1)));
+        let (s, g, p) = (scans.clone(), guards.clone(), print.clone());
+        let monitor = StartupChangeMonitor::new(move || { s.fetch_add(1, Ordering::SeqCst); }).with_guard(move || { g.fetch_add(1, Ordering::SeqCst); });
+        monitor.spawn_coalesce_timer(Some(Arc::new(move || p.load(Ordering::SeqCst))), || true);
+        std::thread::sleep(Duration::from_millis(1200));
+        monitor.poke();
+        let guarded = wait_for(&guards, 1, Duration::from_millis(900));
+        std::thread::sleep(Duration::from_millis(1500));
+        let noise = scans.load(Ordering::SeqCst);
+        print.store(2, Ordering::SeqCst);
+        monitor.poke();
+        let scanned = wait_for(&scans, 1, Duration::from_secs(4));
+        assert!(guarded && noise == 0 && scanned, "guarded={} noise={} scanned={}", guarded, noise, scanned);
     }
 
     #[test]

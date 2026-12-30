@@ -31,6 +31,7 @@ pub mod audit;
 pub mod json;
 pub mod util;
 pub mod usage;
+pub mod fingerprint;
 pub mod scan;
 pub mod denykey;
 

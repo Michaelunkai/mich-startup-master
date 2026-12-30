@@ -11,12 +11,70 @@ use std::path::Path;
 pub fn add(kind: &str, name: &str, scope: &str, command: &str, location: &str, status: &str) -> String {
     let _ = std::fs::create_dir_all(crate::app_data());
     let id = format!("disabled|{}|{}", kind, new_guid_n());
+    let status = &original_start(kind, scope, location, status);
     let record = [id.as_str(), kind, &b64(name), &b64(scope), &b64(command), &b64(location), &b64(status)].join("\t");
     store::update_lines(&disabled_store(), |mut lines| {
         lines.push(record.clone());
         lines
     });
     id
+}
+
+/// After an entry that came back was switched off again: its newest copy replaces the older ones. Only
+/// called once that worked, so a failed attempt never costs the copy there was.
+pub fn keep_newest() {
+    let place = |line: &str| {
+        let p: Vec<&str> = line.split('\t').collect();
+        if p.len() < 7 { None } else { place_of(p[1], &unb64(p[3]), &unb64(p[5]), &unb64(p[6])) }
+    };
+    let older = |lines: &[String]| -> Vec<usize> {
+        let mut seen = std::collections::HashSet::new();
+        lines.iter().enumerate().rev().filter(|(_, line)| place(line).is_some_and(|p| !seen.insert(p))).map(|(i, _)| i).collect()
+    };
+    if older(&store::read_all_lines(&disabled_store())).is_empty() { return; }
+    // Of several copies of one service the first start type is the original one, whichever copy carries it.
+    let original = |lines: &[String], line: &str| -> String {
+        let mut p: Vec<String> = line.split('\t').map(str::to_string).collect();
+        let start = |status: &str| status.split('\t').nth(1).and_then(|s| s.trim().parse::<i64>().ok());
+        if p.len() < 7 || (p[1] != "service" && p[1] != "driver") { return line.to_string(); }
+        let here = place(line);
+        if let Some(status) = lines.iter().filter(|other| place(other) == here).map(|other| unb64(other.split('\t').nth(6).unwrap_or("")))
+            .min_by_key(|status| start(status).unwrap_or(9)) { p[6] = b64(&status); }
+        p.join("\t")
+    };
+    store::update_lines(&disabled_store(), |lines| {
+        let drop = older(&lines);
+        lines.iter().enumerate().filter(|(i, _)| !drop.contains(i)).map(|(_, line)| original(&lines, line)).collect()
+    });
+}
+
+/// A service that was automatic before it was first switched off stays automatic in its record, also when
+/// a program set it to manual in between.
+fn original_start(kind: &str, scope: &str, location: &str, status: &str) -> String {
+    let start = |status: &str| status.split('\t').nth(1).and_then(|s| s.trim().parse::<i64>().ok());
+    if kind != "service" && kind != "driver" { return status.to_string(); }
+    let place = place_of(kind, scope, location, status);
+    store::read_all_lines(&disabled_store()).iter().filter_map(|line| {
+        let p: Vec<&str> = line.split('\t').collect();
+        if p.len() < 7 { return None; }
+        let known = unb64(p[6]);
+        (place_of(p[1], &unb64(p[3]), &unb64(p[5]), &known) == place).then_some(known)
+    }).chain(std::iter::once(status.to_string())).min_by_key(|s| start(s).unwrap_or(9)).unwrap_or_else(|| status.to_string())
+}
+
+/// The one place in Windows a record was made from. `None` for kinds that keep several per place.
+fn place_of(kind: &str, scope: &str, location: &str, status: &str) -> Option<String> {
+    let meta: Vec<&str> = status.split('\t').collect();
+    let part = |i: usize| meta.get(i).copied().unwrap_or("");
+    let place = match kind {
+        "folder" => status.to_string(),
+        "reg" if meta.len() >= 4 => format!("{}|{}|{}|{}", part(0), part(1), part(2), part(6)),
+        "active" if meta.len() >= 4 => format!("{}|{}|{}", part(0), part(1), part(5)),
+        "service" | "driver" => part(0).to_string(),
+        "wmisub" => location.to_string(),
+        _ => return None,
+    };
+    Some(format!("{}|{}|{}", kind, scope, place).to_lowercase())
 }
 
 fn new_guid_n() -> String {

@@ -131,6 +131,64 @@ pub fn query_task_state(location: &str) -> Option<String> {
     result.ok()
 }
 
+/// Where Windows registers every task. Some of its own tasks exist only here, without a file.
+pub const TASK_TREE: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\TaskCache\Tree";
+
+/// `Some(false)`: certainly no such task. `None`: the register cannot be read.
+fn is_registered(location: &str) -> Option<bool> {
+    use crate::reg::{open_subkey, RegRoot, RegView};
+    let read = |path: &str| open_subkey(RegRoot::LocalMachine, path, RegView::Default).is_some();
+    if read(&format!("{}\\{}", TASK_TREE, location.trim_matches('\\'))) { return Some(true); }
+    read(TASK_TREE).then_some(false)
+}
+
+/// Is this task on, as far as a file or a register read can tell? For looking at hundreds of tasks at once:
+/// the Task Scheduler is asked (`ask`) only about a task that certainly exists without a file.
+pub fn task_seems_on(location: &str, ask: bool) -> bool {
+    match task_file_enabled(location) {
+        Ok(enabled) => enabled,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => ask && is_registered(location) == Some(true) && task_enabled(location) == Ok(Some(true)),
+        Err(_) => false,
+    }
+}
+
+/// The task file Windows keeps: is the task switched on in it?
+fn task_file_enabled(location: &str) -> std::io::Result<bool> {
+    let file = format!("{}\\Tasks\\{}", crate::paths::system_dir().trim_end_matches('\\'), location.trim_matches('\\'));
+    let bytes = std::fs::read(&file)?;
+    let text = if bytes.starts_with(&[0xFF, 0xFE]) {
+        String::from_utf16_lossy(&bytes[2..].chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect::<Vec<_>>())
+    } else { String::from_utf8_lossy(&bytes).into_owned() };
+    // Triggers carry an <Enabled> of their own: only the one in <Settings> is the task's.
+    let settings = text.split_once("<Settings").and_then(|(_, rest)| rest.split_once("</Settings>")).map_or("", |(inside, _)| inside);
+    let flag = settings.split_once("<Enabled>").and_then(|(_, rest)| rest.split_once('<')).map_or("true", |(value, _)| value);
+    Ok(!flag.trim().eq_ignore_ascii_case("false"))
+}
+
+/// Is this task switched on? `Ok(None)`: there is no such task. Reads the task file, which is far cheaper
+/// than asking the Task Scheduler; asks it only when the file does not settle it.
+pub fn task_enabled(location: &str) -> Result<Option<bool>, String> {
+    match task_file_enabled(location) {
+        Ok(enabled) => Ok(Some(enabled)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && is_registered(location) == Some(false) => Ok(None),
+        Err(_) => {
+            let location = location.to_string();
+            with_task_com(move || unsafe {
+                let service = connect_task_service()?;
+                let (folder_path, task_name) = split_task_location(&location)?;
+                let missing = |e: &windows::core::Error| is_missing_scheduled_task_hresult(e.code().0);
+                let folder = match service.GetFolder(&windows::core::BSTR::from(folder_path.as_str())) {
+                    Ok(folder) => folder, Err(e) if missing(&e) => return Ok(None), Err(e) => return Err(werr("GetFolder", e)),
+                };
+                match folder.GetTask(&windows::core::BSTR::from(task_name.as_str())) {
+                    Ok(task) => Ok(Some(task.Enabled().map_err(|e| werr("Enabled", e))?.as_bool())),
+                    Err(e) if missing(&e) => Ok(None), Err(e) => Err(werr("GetTask", e)),
+                }
+            })
+        }
+    }
+}
+
 /// C# `TryReadTaskXml` — exact task XML through COM.
 pub fn try_read_task_xml(location: &str) -> Option<String> {
     let location = location.to_string();

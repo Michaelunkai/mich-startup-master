@@ -349,6 +349,8 @@ pub fn commit_managed_task_mutation(task_location: &str, execute: &str, action_a
                 protected_quiet::unprotect_task(&owned_task);
                 enabled::remove_by_task(&owned_task);
             } else {
+                // The user wants it on: the guard must not switch it off again.
+                protected_disabled::unprotect_key(&format!("task|{}", owned_task));
                 if owned_row.mode.eq_ignore_ascii_case("tray") {
                     protected_quiet::protect_task(&owned_task, &owned_row.target, &owned_row.arguments);
                 } else {

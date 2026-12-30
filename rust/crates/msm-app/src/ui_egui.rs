@@ -250,6 +250,8 @@ fn main_window_visible() -> bool {
 }
 
 struct ScanOutcome {
+    /// `CHANGES` when the scan began.
+    as_of: u64,
     items: Vec<StartupItem>,
     fresh: Option<String>,
 }
@@ -258,6 +260,22 @@ struct ScanOutcome {
 /// unbounded channel there and every background scan piled up in memory (about 10 MB/min).
 /// One slot, newest wins; a pending "new item" name is kept so its pop-up is never lost.
 static SCAN_SLOT: std::sync::Mutex<Option<ScanOutcome>> = std::sync::Mutex::new(None);
+
+/// Goes up when an action starts and when it ends. A scan that overlapped one shows the past: it is dropped.
+static CHANGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// One scan for the list, and `CHANGES` as it began. When an app that is switched off brought a new
+/// entry, that entry is switched off first.
+fn scan_for_list(scan: impl Fn() -> Vec<StartupItem>) -> (u64, Vec<StartupItem>) {
+    let as_of = CHANGES.load(Ordering::SeqCst);
+    let items = scan();
+    msm_state::first_seen::observe(&items);
+    if super::elevate::has_test_environment() { return (as_of, items); }
+    let returned = msm_ui::apps::returned(&items);
+    if returned.is_empty() { return (as_of, items); }
+    let _ = msm_actions::set_routes_best_effort(&returned, false);
+    (CHANGES.load(Ordering::SeqCst), scan())
+}
 
 fn post_scan(mut outcome: ScanOutcome) {
     let mut slot = SCAN_SLOT.lock().unwrap_or_else(|e| e.into_inner());
@@ -290,6 +308,9 @@ enum UndoAction {
 
 /// Pause between two resource samples while the window is visible.
 const USAGE_SECONDS: f64 = 3.0;
+
+/// Marks a status message about something that could not be switched.
+const NOT_DONE: &str = "could not be switched";
 
 // ---------------------------------------------------------------------------
 // Dialogs
@@ -380,9 +401,10 @@ pub fn run(start_in_tray: bool) -> i32 {
         loop {
             std::thread::sleep(std::time::Duration::from_secs(30));
             rounds += 1;
-            // Disabled stays disabled: every 5 minutes re-apply the guard to anything a program switched back on.
-            if rounds % 10 == 0 {
-                let _ = msm_state::protected_disabled::enforce_protected();
+            // Disabled stays disabled. Changes are answered at once by the monitor; this pass also covers the
+            // places that cannot notify (a service that was switched back on), and every 5 minutes everything.
+            if !super::elevate::has_test_environment() {
+                let _ = msm_actions::guard::enforce(if rounds % 10 == 0 { msm_actions::guard::Pace::Full } else { msm_actions::guard::Pace::Now });
             }
             let now = (now_nanos() / 1_000_000_000) as u64;
             if now.saturating_sub(LAST_FRAME_SECS.load(Ordering::SeqCst)) >= 20 {
@@ -536,21 +558,17 @@ impl MsmApp {
             struct Reset(Arc<AtomicBool>);
             impl Drop for Reset { fn drop(&mut self) { self.0.store(false, Ordering::SeqCst); } }
             let _reset = Reset(scanning.clone());
-            let scanned = match view::run_guarded_scan(|| msm_core::scan::scan_all_within(25_000)) {
-                Ok(scanned) => scanned,
-                Err(message) => { *SCAN_FAILURE.lock().unwrap() = Some(message); Err(String::new()) }
-            };
-            let items = scanned.unwrap_or_default();
+            let (as_of, items) = view::run_guarded_scan(|| scan_for_list(|| msm_core::scan::scan_all_within(25_000).unwrap_or_default()))
+                .unwrap_or_else(|message| { *SCAN_FAILURE.lock().unwrap() = Some(message); (0, Vec::new()) });
             if items.is_empty() {
                 wake_ui(&ctx);
                 return;
             }
-            msm_state::first_seen::observe(&items);
             let fresh = msm_state::known::detect_new_with(&items);
             let fresh_name = fresh.first().map(|f| f.human_name().to_string());
             scanning.store(false, Ordering::SeqCst);
             let _ = &tx;
-            post_scan(ScanOutcome { items, fresh: fresh_name });
+            post_scan(ScanOutcome { as_of, items, fresh: fresh_name });
             wake_ui(&ctx);
         }).ok();
     }
@@ -566,11 +584,13 @@ impl MsmApp {
                     // guarded channel (scan_tx receives only full ScanOutcomes, so a
                     // rescan here funnels through kick logic on the UI side; the
                     // monitor instead refreshes by direct scan to keep this simple).
-                    let items = msm_core::scan::scan_all();
-                    msm_state::first_seen::observe(&items);
+                    let (as_of, items) = scan_for_list(msm_core::scan::scan_all);
+                    let fresh = msm_state::known::detect_new_with(&items).first().map(|f| f.human_name().to_string());
                     let _ = &tx;
-                    post_scan(ScanOutcome { items, fresh: None });
+                    post_scan(ScanOutcome { as_of, items, fresh });
                     wake_ui(&ctx);
+                }).with_guard(|| {
+                    if !super::elevate::has_test_environment() { let _ = msm_actions::guard::enforce(msm_actions::guard::Pace::Now); }
                 }));
                 monitor.start();
                 loop { std::thread::sleep(std::time::Duration::from_secs(3600)); }
@@ -593,11 +613,13 @@ impl MsmApp {
                job: impl FnOnce() -> Result<(String, Option<UndoAction>), String> + Send + 'static) {
         self.set_status(working.into(), false);
         self.gate.force_begin();
+        CHANGES.fetch_add(1, Ordering::SeqCst);
         let tx = self.mutation_tx.clone();
         let ctx = ctx.clone();
         std::thread::Builder::new().name("msm-mutation".into()).spawn(move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job))
                 .unwrap_or_else(|_| Err("internal error while running the action".to_string()));
+            CHANGES.fetch_add(1, Ordering::SeqCst);
             let _ = tx.send(MutationOutcome { result, note_routes });
             ctx.request_repaint();
         }).ok();
@@ -624,19 +646,26 @@ impl MsmApp {
             }
         }
         let label = row.display_name.clone();
-        let count = candidates.len();
-        let undo_routes = candidates.clone();
+        let items = self.items.clone();
+        // Switching off takes the whole app: hidden entries and other tabs included.
+        let targets = if enable_requested { candidates } else { msm_ui::apps::disable_plan(&items, &row.routes).0 };
         self.run_job(ctx,
             format!("{} {} startup {} for {}.", if enable_requested { "Enabling" } else { "Disabling" },
-                count, if count == 1 { "entry" } else { "entries" }, label),
-            Some(undo_routes),
+                targets.len(), if targets.len() == 1 { "entry" } else { "entries" }, label),
+            Some(targets),
             move || {
-                // Best effort per route: one stubborn route never leaves the rest half done (no Mixed).
-                let (done, failures) = msm_actions::set_routes_best_effort(&candidates, enable_requested);
-                let result: Result<usize, String> = if done == 0 && !failures.is_empty() { Err(failures.join(" | ")) } else { Ok(done) };
-                result.map(|applied| (format!("{} {} startup {} for {}.", if enable_requested { "Enabled" } else { "Disabled" }, applied,
-                    if applied == 1 { "entry" } else { "entries" }, label),
-                    Some(UndoAction::Toggle { routes: candidates.clone(), now_enabled: enable_requested })))
+                let outcome = if enable_requested { msm_ui::apps::enable(&items, &row.routes) } else { msm_ui::apps::disable(&items, &row.routes, &label) };
+                if outcome.done == 0 && !outcome.failures.is_empty() { return Err(outcome.failures.join(" | ")); }
+                let mut message = format!("{} {} startup {} for {}.", if enable_requested { "Enabled" } else { "Disabled" }, outcome.done,
+                    if outcome.done == 1 { "entry" } else { "entries" }, label);
+                if !enable_requested {
+                    if let Some(warning) = msm_ui::apps::boot_warning(&outcome.routes) { message.push_str(&format!(" {}", warning)); }
+                    if !outcome.left_on.is_empty() { message.push_str(&format!(" Left on because a device needs it: {}.", outcome.left_on.join(", "))); }
+                }
+                if !outcome.failures.is_empty() {
+                    message.push_str(&format!(" {} {}: {}", outcome.failures.len(), NOT_DONE, view::failure_text(&outcome.failures[0])));
+                }
+                Ok((message, Some(UndoAction::Toggle { routes: outcome.routes, now_enabled: enable_requested })))
             });
     }
 
@@ -647,12 +676,17 @@ impl MsmApp {
         }
         let enable_requested = !route.enabled;
         let name = route.human_name().to_string();
+        let items = self.items.clone();
         self.run_job(ctx,
             format!("{} {}.", if enable_requested { "Enabling" } else { "Disabling" }, name),
             Some(vec![route.clone()]),
             move || {
-                if enable_requested { msm_actions::enable_forced(&route) } else { msm_actions::disable_forced(&route) }
-                    .map(|_| (format!("{} {}.", if enable_requested { "Enabled" } else { "Disabled" }, name),
+                // Enabling one entry also ends "this app stays off" for the whole app.
+                let result = if enable_requested {
+                    let outcome = msm_ui::apps::enable(&items, std::slice::from_ref(&route));
+                    outcome.failures.into_iter().next().map_or(Ok(()), Err)
+                } else { msm_actions::disable_forced(&route) };
+                result.map(|_| (format!("{} {}.", if enable_requested { "Enabled" } else { "Disabled" }, name),
                         Some(UndoAction::Toggle { routes: vec![route.clone()], now_enabled: enable_requested })))
             });
     }
@@ -660,7 +694,9 @@ impl MsmApp {
     fn purge_row(&mut self, ctx: &Context, row: &InventoryRow) {
         let routes = row.routes.clone();
         let label = row.display_name.clone();
+        let items = self.items.clone();
         self.run_job(ctx, format!("Purging {} everywhere\u{2026}", label), None, move || {
+            msm_ui::apps::keep_app_off(&items, &routes, &label);
             msm_actions::purge::purge_all(&routes, &label).map(|receipt| {
                 let message = format!("Purged {} everywhere \u{00B7} {} removed \u{00B7} restore it from the Hidden view.", label, receipt.removed);
                 let undo = if receipt.backup_id.is_empty() { None } else {
@@ -840,6 +876,37 @@ fn cols(width: f32) -> Cols {
     }
 }
 
+impl MsmApp {
+    /// Test hook MSM_UI_TOGGLE=<app name>, with MSM_SHOT_PATH: presses that row the way a click does, presses it
+    /// again at once, then Undo, then the row once more. Prints what the window shows and when.
+    fn test_toggle(&mut self, ctx: &Context) -> Option<bool> {
+        static STEP: std::sync::Mutex<(u32, Option<std::time::Instant>)> = std::sync::Mutex::new((0, None));
+        let name = std::env::var("MSM_UI_TOGGLE").ok()?;
+        let (step, since) = *STEP.lock().unwrap();
+        let next = |step: u32| *STEP.lock().unwrap() = (step, Some(std::time::Instant::now()));
+        let ms = since.map_or(0, |t| t.elapsed().as_millis());
+        let Some(index) = self.rows.iter().position(|row| row.display_name.eq_ignore_ascii_case(&name)) else { return Some(false) };
+        let (on, off) = (self.rows[index].any_enabled(), self.rows[index].all_disabled());
+        let mut report = |what: &str| println!("UI {} after {} ms: on={} off={} dialog={} status={}", what, ms, on, off, self.pending_confirm.is_some(), self.status);
+        match step {
+            0 | 2 | 4 if self.gate.busy() => {}
+            0 if on && !self.scanning.load(Ordering::SeqCst) => { report("ready"); self.toggle_row(ctx, index); self.toggle_row(ctx, index); next(1); }
+            1 if off => { report("switched off"); next(2); }
+            2 if ms > 6000 => {
+                report("still off, rescanned");
+                if let Some((_, undo, _)) = self.undo.take() { self.run_undo(ctx, undo); }
+                next(3);
+            }
+            3 if on && !self.gate.busy() => { report("undone"); next(4); }
+            4 if ms > 3000 => { self.toggle_row(ctx, index); next(5); }
+            5 if off && !self.gate.busy() => { report("switched off again"); next(6); return Some(true); }
+            1 | 3 | 5 if ms > 15_000 => { report("STUCK"); std::process::exit(3); }
+            _ => {}
+        }
+        Some(false)
+    }
+}
+
 impl eframe::App for MsmApp {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         // Test hook MSM_SHOT_PATH: render-exact PNG of this window (no screen copy), then exit. Used with MSM_UI_SCALE.
@@ -847,7 +914,8 @@ impl eframe::App for MsmApp {
             static FRAMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             let n = FRAMES.fetch_add(1, Ordering::SeqCst);
             ctx.request_repaint();
-            if n == 240 { ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default())); }
+            // With MSM_UI_TOGGLE the picture is taken when the toggled row has settled.
+            if self.test_toggle(ctx).unwrap_or(n == 240) { ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default())); }
             let shot = ctx.input(|i| i.events.iter().find_map(|e| if let egui::Event::Screenshot { image, .. } = e { Some(image.clone()) } else { None }));
             if let Some(image) = shot {
                 let [w, h] = image.size;
@@ -910,6 +978,11 @@ impl eframe::App for MsmApp {
         // Scan outcomes.
         loop {
             match take_scan().ok_or(TryRecvError::Empty) {
+                Ok(outcome) if outcome.as_of != CHANGES.load(Ordering::SeqCst) => {
+                    // It began before the last action ended. The action already updated the list; look again.
+                    if !self.gate.busy() { self.kick_scan(ctx); }
+                    break;
+                }
                 Ok(outcome) => {
                     self.items = outcome.items;
                     msm_state::cache::save(&self.items);
@@ -939,13 +1012,19 @@ impl eframe::App for MsmApp {
                     }
                     match outcome.result {
                         Ok((message, undo)) => {
-                            self.set_status(message.clone(), false);
+                            if let Some(UndoAction::Toggle { routes, now_enabled }) = &undo {
+                                view::apply_change(&mut self.items, routes, *now_enabled);
+                                self.rebuild_rows();
+                            }
+                            // Part of it did not work: leave that readable.
+                            if message.contains(NOT_DONE) { self.error_hold_until = now + view::ERROR_HOLD_SECONDS; }
+                            self.set_status(message.clone(), message.contains(NOT_DONE));
                             if let Some(undo) = undo {
                                 self.undo = Some((message, undo, now + 15.0));
                             }
                         }
                         Err(error) => {
-                            self.set_status(format!("Action failed \u{2014} everything was left unchanged. {}", error), true);
+                            self.set_status(format!("Nothing was changed: {}", view::failure_text(&error)), true);
                             self.error_hold_until = now + view::ERROR_HOLD_SECONDS;
                         }
                     }
@@ -1673,19 +1752,11 @@ impl MsmApp {
             UndoAction::Toggle { routes, now_enabled } => {
                 let label = routes.first().map(|r| r.human_name().to_string()).unwrap_or_default();
                 self.run_job(ctx, format!("Undoing \u{2014} {} {}.", if now_enabled { "disabling" } else { "enabling" }, label), None, move || {
-                    let mut applied = 0usize;
-                    let mut error = String::new();
-                    for route in &routes {
-                        let wanted = !now_enabled;
-                        let result = if wanted == route.enabled { Ok(()) }
-                            else if wanted { msm_actions::enable_forced(route) } else { msm_actions::disable_forced(route) };
-                        match result { Ok(()) => applied += 1, Err(e) => error = e }
-                    }
-                    if applied > 0 {
-                        Ok((format!("Undone \u{2014} {} {}.", applied, if applied == 1 { "entry" } else { "entries" }), None))
-                    } else {
-                        Err(format!("Undo failed: {}", error))
-                    }
+                    let outcome = msm_ui::apps::undo(&routes, now_enabled, &label);
+                    if outcome.done == 0 && !outcome.failures.is_empty() { return Err(format!("Undo: {}", outcome.failures.join(" | "))); }
+                    let mut message = format!("Undone \u{2014} {} {}.", outcome.done, if outcome.done == 1 { "entry" } else { "entries" });
+                    if !outcome.failures.is_empty() { message.push_str(&format!(" {} {}: {}", outcome.failures.len(), NOT_DONE, view::failure_text(&outcome.failures[0]))); }
+                    Ok((message, Some(UndoAction::Toggle { routes: outcome.routes, now_enabled: !now_enabled })))
                 });
             }
             UndoAction::AddManaged { task } => {
@@ -1907,10 +1978,10 @@ mod scan_slot_tests {
     fn scan_slot_keeps_only_newest_and_keeps_fresh_name() {
         let _ = take_scan();
         for _ in 0..1000 {
-            post_scan(ScanOutcome { items: Vec::new(), fresh: None });
+            post_scan(ScanOutcome { as_of: 0, items: Vec::new(), fresh: None });
         }
-        post_scan(ScanOutcome { items: Vec::new(), fresh: Some("NewThing".into()) });
-        post_scan(ScanOutcome { items: Vec::new(), fresh: None });
+        post_scan(ScanOutcome { as_of: 0, items: Vec::new(), fresh: Some("NewThing".into()) });
+        post_scan(ScanOutcome { as_of: 0, items: Vec::new(), fresh: None });
         let got = take_scan().expect("one outcome");
         assert_eq!(got.fresh.as_deref(), Some("NewThing"));
         assert!(take_scan().is_none(), "only one slot, never a queue");

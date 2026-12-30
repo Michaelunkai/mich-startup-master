@@ -476,9 +476,9 @@ pub fn add_loaded_user_registry_startup(items: &mut Vec<StartupItem>) {
             }
             crate::scan_extensions::add_subkey_default_values(items, RegRoot::Users, view, &format!("{}SOFTWARE\\Classes\\Protocols\\Filter", prefix), &scope, "Protocol Filter", false, "Protocol filter handler", label);
             crate::scan_extensions::add_subkey_default_values(items, RegRoot::Users, view, &format!("{}SOFTWARE\\Classes\\Protocols\\Handler", prefix), &scope, "Protocol Handler", false, "Protocol handler handler", label);
-            crate::scan_extensions::add_subkey_default_values(items, RegRoot::Users, view, &format!("{}SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\ShellServiceObjects", prefix), &scope, "Explorer Startup Extension", false, "Explorer loads this COM extension during desktop startup", label);
-            crate::scan_extensions::add_subkey_default_values(items, RegRoot::Users, view, &format!(r"{}Software\Classes\*\ShellEx\ContextMenuHandlers", prefix), &scope, "Context Menu Handler", false, "File context menu handler", label);
-            crate::scan_extensions::add_subkey_default_values(items, RegRoot::Users, view, &format!(r"{}Software\Classes\Drive\ShellEx\ContextMenuHandlers", prefix), &scope, "Context Menu Handler", false, "Drive context menu handler", label);
+            crate::scan_extensions::add_shell_objects(items, RegRoot::Users, view, &prefix, &scope, label);
+            add_registry_values(items, RegRoot::Users, view, &format!("{}Software\\Microsoft\\Command Processor", prefix), &scope, "Legacy Windows Run", true,
+                "Runs in every command prompt that starts, also at sign-in", Some(&["AutoRun"]), label);
             crate::scan_extensions::add_explorer_shell_extensions(items, RegRoot::Users, view, &scope, Some(&prefix), label);
             crate::scan_extensions::add_internet_explorer_addons(items, RegRoot::Users, view, &scope, Some(&prefix), label);
             add_active_setup(items, RegRoot::Users, view, &scope, Some(&format!("{}SOFTWARE\\Microsoft\\Active Setup\\Installed Components", prefix)), label);
@@ -610,9 +610,9 @@ fn add_registry_startup_extensions_for_root(items: &mut Vec<StartupItem>, root: 
     }
     crate::scan_extensions::add_subkey_default_values(items, root, view, r"SOFTWARE\Classes\Protocols\Filter", scope, "Protocol Filter", false, "Protocol filter handler", label);
     crate::scan_extensions::add_subkey_default_values(items, root, view, r"SOFTWARE\Classes\Protocols\Handler", scope, "Protocol Handler", false, "Protocol handler handler", label);
-    crate::scan_extensions::add_subkey_default_values(items, root, view, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\ShellServiceObjects", scope, "Explorer Startup Extension", false, "Explorer loads this COM extension during desktop startup", label);
-    crate::scan_extensions::add_subkey_default_values(items, root, view, r"Software\Classes\*\ShellEx\ContextMenuHandlers", scope, "Context Menu Handler", false, "File context menu handler", label);
-    crate::scan_extensions::add_subkey_default_values(items, root, view, r"Software\Classes\Drive\ShellEx\ContextMenuHandlers", scope, "Context Menu Handler", false, "Drive context menu handler", label);
+    crate::scan_extensions::add_shell_objects(items, root, view, "", scope, label);
+    add_registry_values(items, root, view, r"Software\Microsoft\Command Processor", scope, "Legacy Windows Run", true,
+        "Runs in every command prompt that starts, also at sign-in", Some(&["AutoRun"]), label);
     crate::scan_extensions::add_explorer_shell_extensions(items, root, view, scope, None, label);
     crate::scan_extensions::add_internet_explorer_addons(items, root, view, scope, None, label);
 }

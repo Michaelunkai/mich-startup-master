@@ -143,4 +143,11 @@ pub fn tick_ms() -> u128 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)
 }
 
-
+/// The user's own remote-access and watchdog tools: never removed by `rm`, and never fought over in real time
+/// because of an old record.
+pub fn is_own_infrastructure(text: &str) -> bool {
+    const NEEDLES: [&str; 8] = ["qrpowershellconnect", "autowork-watchdog", "qrmcp", "pc-mcp",
+        "sshd", "tailscale", "blackcinema", "michstartupmasterapp"];
+    let text = text.to_lowercase();
+    NEEDLES.iter().any(|needle| text.contains(needle))
+}

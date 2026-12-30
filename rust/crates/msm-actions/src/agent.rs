@@ -412,6 +412,11 @@ fn enforce_row(row: &msm_state::enabled::Row) -> Result<bool, String> {
         }
         let state = msm_core::tasks_com::query_task_state(&task_location);
         if state.is_none() {
+            // The app was uninstalled: its task is gone for good, so is the wish to have it on.
+            if !is_managed && !std::path::Path::new(&expected_exec).is_file() {
+                enabled::remove_by_task(&task_location);
+                return Ok(false);
+            }
             if is_managed {
                 msm_core::managed::register_logon_task_at(&task_location, &expected_exec, &expected_args, true)?;
             } else {

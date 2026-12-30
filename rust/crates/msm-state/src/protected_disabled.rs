@@ -1,8 +1,8 @@
 //! ProtectedDisabledService — the boot-disabled guard. Row: 8 B64 columns
-//! (Key, Id, Type, Name, Scope, Command, Location, Status).
+//! (Key, Id, Type, Name, Scope, Command, Location, Status) and, since 3.4, when the user switched it off
+//! (Unix milliseconds). `msm-actions::guard` acts on these rows.
 
 use crate::{protected_disabled_store, store};
-use msm_core::reg::{RegKind, RegRoot, RegView};
 use msm_core::util::{b64, eq_ci, unb64};
 use std::path::Path;
 
@@ -16,6 +16,8 @@ pub struct Row {
     pub command: String,
     pub location: String,
     pub status: String,
+    /// When the user switched it off; 0 in rows written before 3.4.
+    pub since: u128,
 }
 
 /// C# `CanonicalizeKey` — normalize stored keys against their live metadata.
@@ -70,6 +72,7 @@ fn parse_rows(lines: Vec<String>) -> Vec<Row> {
         let mut row = Row {
             key: unb64(parts[0]), id: unb64(parts[1]), kind: unb64(parts[2]), name: unb64(parts[3]),
             scope: unb64(parts[4]), command: unb64(parts[5]), location: unb64(parts[6]), status: unb64(parts[7]),
+            since: parts.get(8).and_then(|s| s.trim().parse().ok()).unwrap_or(0),
         };
         row.key = canonicalize_key(&row);
         rows.push(row);
@@ -80,12 +83,28 @@ fn parse_rows(lines: Vec<String>) -> Vec<Row> {
 fn serialize(rows: &[Row]) -> Vec<String> {
     rows.iter().map(|r| [
         b64(&r.key), b64(&r.id), b64(&r.kind), b64(&r.name), b64(&r.scope),
-        b64(&r.command), b64(&r.location), b64(&r.status),
+        b64(&r.command), b64(&r.location), b64(&r.status), r.since.to_string(),
     ].join("\t")).collect()
 }
 
 pub fn load_rows() -> Vec<Row> {
     parse_rows(store::read_all_lines(&protected_disabled_store()))
+}
+
+/// The rows, read again only after the file changed: the guard asks every time something moves.
+pub fn load_rows_cached() -> std::sync::Arc<Vec<Row>> {
+    type Cache = Option<((std::path::PathBuf, Option<std::time::SystemTime>, u64), std::sync::Arc<Vec<Row>>)>;
+    static CACHE: std::sync::Mutex<Cache> = std::sync::Mutex::new(None);
+    let path = protected_disabled_store();
+    let meta = std::fs::metadata(&path).ok();
+    let stamp = (path, meta.as_ref().and_then(|m| m.modified().ok()), meta.map_or(0, |m| m.len()));
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((known, rows)) = cache.as_ref() {
+        if *known == stamp { return rows.clone(); }
+    }
+    let rows = std::sync::Arc::new(load_rows());
+    *cache = Some((stamp, rows.clone()));
+    rows
 }
 
 fn mutate(update: impl FnOnce(Vec<Row>) -> Vec<Row>) {
@@ -96,8 +115,9 @@ fn mutate(update: impl FnOnce(Vec<Row>) -> Vec<Row>) {
 pub fn key_for_item(item: &msm_core::model::StartupItem) -> String {
     let id = &item.id;
     let lower = id.to_lowercase();
-    if lower.starts_with("disabled|winlogon|") || lower.starts_with("disabled|appinit|") || lower.starts_with("disabled|advanced|") {
-        return advanced_protection_key_for_item(item);
+    if ["disabled|winlogon|", "disabled|appinit|", "disabled|advanced|", "winlogon|", "appinit|", "advanced|", "extension|"].iter().any(|p| lower.starts_with(p)) {
+        let key = advanced_protection_key_for_item(item);
+        return if key.is_empty() && !lower.starts_with("disabled|") { id.clone() } else { key };
     }
     let meta: Vec<&str> = item.status.split('\t').collect();
     if lower.starts_with("disabled|reg|") {
@@ -123,24 +143,34 @@ pub fn key_for_item(item: &msm_core::model::StartupItem) -> String {
     id.clone()
 }
 
+/// One component of a list value. Its text is the identity: its position moves when a neighbour is removed.
+fn component_key(root: &str, sub_key: &str, value: &str, view: &str, component: &str) -> String {
+    format!("{}|{}", msm_core::ids::advanced_protection_key(root, sub_key, value, -1, view), b64(component.trim()))
+}
+
 fn advanced_protection_key_for_item(item: &msm_core::model::StartupItem) -> String {
     let id = &item.id;
     let lower = id.to_lowercase();
     if lower.starts_with("disabled|winlogon|") || lower.starts_with("disabled|appinit|") || lower.starts_with("disabled|advanced|") {
         if let Ok(record) = crate::disabled::decode_advanced(&item.status) {
-            return msm_core::ids::advanced_protection_key(&record.root_name, &record.sub_key, &record.value_name, record.original_index, &record.registry_view);
+            return if matches!(record.route_type.as_str(), "winlogon" | "advanced") || record.route_type.starts_with("list:") {
+                component_key(&record.root_name, &record.sub_key, &record.value_name, &record.registry_view, &record.component)
+            } else {
+                msm_core::ids::advanced_protection_key(&record.root_name, &record.sub_key, &record.value_name, -1, &record.registry_view)
+            };
         }
     }
     if lower.starts_with("winlogon|") {
         let parts: Vec<&str> = id.split('|').collect();
         if parts.len() >= 7 {
-            return msm_core::ids::advanced_protection_key(&msm_core::util::unb64(parts[2]), &msm_core::util::unb64(parts[3]), &msm_core::util::unb64(parts[4]), parts[5].parse().unwrap_or(-1), parts[6]);
+            return component_key(&unb64(parts[2]), &unb64(parts[3]), &unb64(parts[4]), parts[6], &item.command);
         }
     }
     if lower.starts_with("advanced|") {
         let parts: Vec<&str> = id.split('|').collect();
         if parts.len() >= 5 {
-            return msm_core::ids::advanced_protection_key(&msm_core::util::unb64(parts[1]), &msm_core::util::unb64(parts[2]), &msm_core::util::unb64(parts[3]), parts[4].parse().unwrap_or(-1), &item.registry_view);
+            let view = if item.registry_view.is_empty() { msm_core::reg::native_registry_view().label() } else { &item.registry_view };
+            return component_key(&unb64(parts[1]), &unb64(parts[2]), &unb64(parts[3]), view, &item.command);
         }
     }
     if lower.starts_with("appinit|") {
@@ -153,23 +183,42 @@ fn advanced_protection_key_for_item(item: &msm_core::model::StartupItem) -> Stri
         let parts: Vec<&str> = id.split('|').collect();
         if parts.len() >= 6 {
             let view = if item.registry_view.is_empty() { msm_core::reg::native_registry_view().label().to_string() } else { item.registry_view.clone() };
-            return msm_core::ids::advanced_protection_key(&msm_core::util::unb64(parts[2]), &msm_core::util::unb64(parts[3]), &msm_core::util::unb64(parts[4]), -1, &view);
+            let name = unb64(parts[4]);
+            if let Some((name, _)) = name.split_once('#') {
+                return component_key(&unb64(parts[2]), &unb64(parts[3]), name, &view, &item.command);
+            }
+            return msm_core::ids::advanced_protection_key(&unb64(parts[2]), &unb64(parts[3]), &name, -1, &view);
         }
     }
     String::new()
 }
 
 pub fn protect(item: &msm_core::model::StartupItem) {
+    protect_since(item, 0);
+}
+
+/// The user switched it off just now: it is guarded in real time.
+pub fn protect_now(item: &msm_core::model::StartupItem) {
+    protect_since(item, msm_core::util::tick_ms());
+}
+
+fn protect_since(item: &msm_core::model::StartupItem, since: u128) {
     let key = key_for_item(item);
     if key.is_empty() { return; }
     let _ = std::fs::create_dir_all(crate::app_data());
     let row = Row { key: key.clone(), id: item.id.clone(), kind: item.source.clone(), name: item.name.clone(),
-        scope: item.scope.clone(), command: item.command.clone(), location: item.location.clone(), status: item.status.clone() };
+        scope: item.scope.clone(), command: item.command.clone(), location: item.location.clone(), status: item.status.clone(), since };
     mutate(|mut rows| {
+        let known = rows.iter().find(|r| eq_ci(&r.key, &key)).map_or(0, |r| r.since);
         rows.retain(|r| !eq_ci(&r.key, &key));
-        rows.push(row.clone());
+        rows.push(Row { since: row.since.max(known), ..row.clone() });
         rows
     });
+}
+
+/// Forget every row the test picks.
+pub fn unprotect_where(pick: impl Fn(&Row) -> bool) {
+    if load_rows_cached().iter().any(&pick) { mutate(|rows| rows.into_iter().filter(|r| !pick(r)).collect()); }
 }
 
 pub fn unprotect(item: &msm_core::model::StartupItem) {
@@ -205,136 +254,13 @@ pub fn protect_current_disabled() -> String {
     format!("PROTECT_DISABLED count={} store={}", count, protected_disabled_store().display())
 }
 
-/// `--enforce-disabled` receipt + the guard engine itself.
-pub fn enforce_protected() -> String {
-    let mut actions = 0usize;
-    let mut failures = 0usize;
-    let rows = load_rows();
-    for row in &rows {
-        match enforce_row(row) {
-            Ok(true) => actions += 1,
-            Ok(false) => {}
-            Err(_) => failures += 1,
-        }
-    }
-    format!("ENFORCE_DISABLED protected={} actions={} failures={}", rows.len(), actions, failures)
-}
-
-fn enforce_row(row: &Row) -> Result<bool, String> {
-    let key = row.key.to_lowercase();
-    if key.starts_with("advanced|")
-        || row.id.to_lowercase().starts_with("disabled|winlogon|")
-        || row.id.to_lowercase().starts_with("disabled|appinit|")
-        || row.id.to_lowercase().starts_with("disabled|advanced|") {
-        return enforce_advanced(row.status.clone());
-    }
-    if key.starts_with("task|") {
-        msm_core::managed::run_checked("schtasks.exe", &format!("/Change /TN {} /Disable", msm_core::util::q(&row.location)), 30_000)?;
-        return Ok(true);
-    }
-    if key.starts_with("reg|") || row.kind == "Registry Run" {
-        let meta: Vec<&str> = row.status.split('\t').collect();
-        let (root, sub_key, value_name) = if meta.len() >= 4 && meta[0].starts_with("HKEY_") {
-            (root_from(meta[0], if meta.len() > 6 { meta[6] } else { "" }), meta[1].to_string(), meta[2].to_string())
-        } else {
-            let value_name = meta.first().copied().unwrap_or(&row.name).to_string();
-            let root = if row.scope.eq_ignore_ascii_case("Machine") { RegRoot::LocalMachine } else { RegRoot::CurrentUser };
-            (root, r"Software\Microsoft\Windows\CurrentVersion\Run".to_string(), value_name)
-        };
-        if let Some(handle) = msm_core::reg::open_subkey_write(root, &sub_key, RegView::Default) {
-            if handle.value_names().iter().any(|n| n.eq_ignore_ascii_case(&value_name)) {
-                if handle.delete_value(&value_name) {
-                    return Ok(true);
-                }
-            }
-        }
-        return Ok(false);
-    }
-    if key.starts_with("active|") || row.kind == "Active Setup" {
-        let meta: Vec<&str> = row.status.split('\t').collect();
-        if meta.len() < 3 { return Ok(false); }
-        let root = root_from(meta[0], if meta.len() > 5 { meta[5] } else { "" });
-        if let Some(handle) = msm_core::reg::open_subkey_write(root, meta[1], RegView::Default) {
-            if handle.value_names().iter().any(|n| n.eq_ignore_ascii_case(meta[2])) {
-                if handle.delete_value(meta[2]) {
-                    return Ok(true);
-                }
-            }
-        }
-        return Ok(false);
-    }
-    if key.starts_with("service|") || key.starts_with("driver|") || row.kind == "Windows Service" || row.kind == "System Driver" {
-        let service_name = row.status.split('\t').next().unwrap_or("").to_string();
-        if service_name.is_empty() { return Ok(false); }
-        let path = format!(r"SYSTEM\CurrentControlSet\Services\{}", service_name);
-        if let Some(handle) = msm_core::reg::open_subkey_write(RegRoot::LocalMachine, &path, RegView::Default) {
-            if let Some((_, msm_core::reg::RegValue::DWord(current))) = handle.value("Start") {
-                if current == 4 {
-                    return Ok(false);
-                }
-            }
-            if handle.set_value("Start", RegKind::DWord, &msm_core::reg::RegValue::DWord(4)) {
-                return Ok(true);
-            }
-        }
-        return Ok(false);
-    }
-    if key.starts_with("folder|") || row.kind == "Startup Folder" {
-        let original = if !row.status.trim().is_empty() { row.status.clone() } else { row.command.clone() };
-        if !original.trim().is_empty() && std::path::Path::new(&original).is_file() {
-            let _ = std::fs::create_dir_all(crate::disabled_startup_folder());
-            let dest = crate::disabled_startup_folder().join(format!("{}.protected.{}.disabled",
-                original.rsplit('\\').next().unwrap_or("file"), ticks()));
-            if std::fs::rename(&original, &dest).is_ok() {
-                return Ok(true);
-            }
-        }
-        return Ok(false);
-    }
-    if key.starts_with("wmisub|") || row.kind == "WMI Event Consumer" {
-        // Bindings are deleted through the WMI store; the quiet engine recreates them on enable.
-        return crate::wmi_guard::delete_binding(&row.location).map(|deleted| deleted);
-    }
-    Ok(false)
-}
-
-fn ticks() -> u128 {
-    msm_core::util::tick_ms()
-}
-
-fn root_from(name: &str, view_label: &str) -> RegRoot {
-    let _ = view_label;
-    RegRoot::parse(name).unwrap_or(RegRoot::LocalMachine)
-}
-
-fn enforce_advanced(status: String) -> Result<bool, String> {
-    let record = crate::disabled::decode_advanced(&status)?;
-    let Some(root) = RegRoot::parse(&record.root_name) else { return Err("unsupported root".into()) };
-    let view = RegView::parse(&record.registry_view);
-    use msm_core::reg::{read_registry_value_state, registry_value_state_equals, write_registry_value_state_exact};
-    if let (Some(guard), name) = (&record.guard_before, record.guard_value_name.as_str()) {
-        if !name.is_empty() && !registry_value_state_equals(&read_registry_value_state(root, &record.sub_key, name, view), guard) {
-            return Err("Guarded registry value changed externally; protected disable was not enforced".into());
-        }
-    }
-    let current = read_registry_value_state(root, &record.sub_key, &record.value_name, view);
-    if registry_value_state_equals(&current, &record.after) {
-        return Ok(false);
-    }
-    if !registry_value_state_equals(&current, &record.before) {
-        return Err("Registry startup value changed externally; protected disable refuses to overwrite it".into());
-    }
-    write_registry_value_state_exact(root, &record.sub_key, &record.value_name, view, &record.before, &record.after)?;
-    Ok(true)
-}
-
 /// Retire a disabled protection by its exact key (used when a task is deleted).
 pub fn protect_key(key: &str, location: &str, kind: &str, status: &str) {
     if key.trim().is_empty() { return; }
     let _ = std::fs::create_dir_all(crate::app_data());
     let row = Row { key: key.to_string(), id: format!("task|{}", location), kind: kind.to_string(),
         name: location.rsplit('\\').next().unwrap_or(location).to_string(), scope: "User/System".into(),
-        command: String::new(), location: location.to_string(), status: status.to_string() };
+        command: String::new(), location: location.to_string(), status: status.to_string(), since: 0 };
     mutate(|mut rows| {
         rows.retain(|r| !eq_ci(&r.key, key));
         rows.push(row.clone());

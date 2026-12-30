@@ -11,7 +11,7 @@ pub fn delete_binding(location: &str) -> Result<bool, String> {
             let _ = com;
             // PowerShell performs the exact WMI deletion with the archived metadata.
             let script = format!(
-                "$ErrorActionPreference='Stop';$b=[wmi]('{}');$b.Delete();",
+                "$ErrorActionPreference='Stop';try{{$b=[wmi]('{}');$b.Delete()}}catch{{$e=$_.Exception;while($e.InnerException){{$e=$e.InnerException}};if($e.ErrorCode -ne 'NotFound'){{throw}}}}",
                 location.replace('\'', "''")
             );
             msm_core::managed::run_checked(&msm_core::managed::power_shell_exe(),
@@ -39,10 +39,9 @@ pub fn binding_exists(location: &str) -> Result<bool, String> {
             let rows: Vec<BindingRow> = wmi.raw_query("SELECT Filter, Consumer FROM __FilterToConsumerBinding")
                 .map_err(|e| format!("binding query failed: {}", e))?;
             Ok(rows.iter().any(|r| {
-                // The stored object path embeds the raw Filter/Consumer strings in quotes.
-                let rebuilt = format!("__FilterToConsumerBinding.Filter=\"{}{}\",Consumer=\"{}{}\"",
-                    r.filter, quote(), r.consumer, quote());
-                rebuilt == location
+                // The object path escapes backslashes and quotes, exactly as the scan writes it.
+                let esc = |value: &str| value.replace('\\', "\\\\").replace('"', "\\\"");
+                location == format!("__FilterToConsumerBinding.Filter=\"{}\",Consumer=\"{}\"", esc(&r.filter), esc(&r.consumer))
             }))
         })
         .map_err(|e| e.to_string())?
@@ -71,7 +70,4 @@ fn encode_command(script: &str) -> String {
     let utf16: Vec<u8> = script.encode_utf16().flat_map(|c| c.to_le_bytes()).collect();
     base64::engine::general_purpose::STANDARD.encode(&utf16)
 }
-
-/// A plain double-quote character (keeps the format string above readable).
-fn quote() -> char { '"' }
 

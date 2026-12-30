@@ -41,15 +41,15 @@ pub fn read_only_extension_item(kind: &str, root: RegRoot, sub_key: &str, value_
 
 fn protected_extension_reason(kind: &str) -> &'static str {
     match kind {
-        "known-dll" => "Protected: this system library list is read before any program starts. Removing an entry can stop Windows from booting, so it is never changed from here.",
-        "service-dependency" => "Not a separate startup item: it is the start type of a Windows service. Disable the service itself from its own row.",
-        "network-provider" => "Protected: removing a network provider can break sign-in or file sharing. Remove it through its own installer.",
-        "print-monitor" | "print-provider" => "Protected: the print spooler loads this component. Remove it through the printer or driver installer.",
-        "security-provider" => "Protected: removing a security provider can lock the machine out of sign-in.",
-        "icon-service-library" => "Protected: Windows icon rendering depends on this library.",
-        "terminal-server-startup" => "Protected: part of the remote desktop session host; change it through Remote Desktop configuration.",
-        "image-hijack" => "Read-only: this launch redirection is owned by the program that registered it; remove it with that program.",
-        _ => "This Windows registration is a key, not a single value; removing it cannot be restored exactly from here, so it is shown for coverage only.",
+        "known-dll" => "Windows reads this system library list before any program starts. Switching an entry off can stop Windows from booting.",
+        "service-dependency" => "This is the start type of a Windows service that another service needs.",
+        "network-provider" => "Switching a network provider off can break sign-in or file sharing.",
+        "print-monitor" | "print-provider" => "The print spooler loads this component. Switching it off can stop printing.",
+        "security-provider" => "Switching a security provider off can lock this PC out of sign-in.",
+        "icon-service-library" => "Windows draws icons with this library.",
+        "terminal-server-startup" => "Part of Remote Desktop sessions.",
+        "image-hijack" => "This redirects or blocks the named program. Switching it off lets that program start normally again.",
+        _ => "The saved registration is put back unchanged when you enable it.",
     }
 }
 
@@ -159,7 +159,9 @@ pub fn add_subkey_default_values(items: &mut Vec<StartupItem>, root: RegRoot, vi
     for child_name in parent.subkey_names() {
         let child_path = format!("{}\\{}", parent_path, child_name);
         let Some(child) = open_subkey(root, &child_path, view) else { continue };
-        let default = child.value("").map(|(_, v)| v.display()).unwrap_or_default();
+        let mut default = child.value("").map(|(_, v)| v.display()).unwrap_or_default();
+        // Without a default value the key's own name is the class.
+        if default.trim().is_empty() { default = normalize_com_class_id(&child_name); }
         if default.trim().is_empty() {
             continue;
         }
@@ -234,6 +236,82 @@ fn add_registry_extension_list_value(items: &mut Vec<StartupItem>, root: RegRoot
         items.push(read_only_extension_item(kind, root, sub_key,
             &format!("{}{}", value_name, if parts.len() > 1 { format!("#{}", i + 1) } else { String::new() }),
             scope, source, &crate::paths::expand_system_module_path(part), status, view_label, true));
+    }
+}
+
+/// Explorer's own objects: what it loads when the desktop starts, and what it loads for its menus.
+pub fn add_shell_objects(items: &mut Vec<StartupItem>, root: RegRoot, view: RegView, prefix: &str, scope: &str, view_label: &str) {
+    // `AutoStart` is the switch: Explorer loads only the objects that carry it.
+    let parent = format!(r"{}SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\ShellServiceObjects", prefix);
+    add_class_objects(items, root, view, &parent, "AutoStart", scope, "Explorer Startup Extension", "shell-service-object", "",
+        "Explorer loads this COM extension during desktop startup", view_label);
+    for class in ["*", "Drive", "AllFileSystemObjects", "Folder", "Directory", r"Directory\Background"] {
+        for handlers in ["ContextMenuHandlers", "PropertySheetHandlers", "DragDropHandlers", "CopyHookHandlers", "ColumnHandlers"] {
+            add_subkey_default_values(items, root, view, &format!(r"{}Software\Classes\{}\ShellEx\{}", prefix, class, handlers), scope,
+                "Context Menu Handler", false, &format!("Explorer loads it for {} ({})", if class == "*" { "files" } else { class }, handlers), view_label);
+        }
+    }
+}
+
+/// What the sign-in screen and Winlogon load.
+fn add_sign_in_objects(items: &mut Vec<StartupItem>) {
+    let (root, label) = (RegRoot::LocalMachine, native_registry_view().label());
+    let view = native_registry_view();
+    const AUTHENTICATION: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Authentication";
+    add_class_objects(items, root, view, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\GpExtensions", "DllName", "Machine",
+        "Winlogon Notification", "gp-extension", "Policy extension: ", "Group Policy loads this extension at boot and sign-in", label);
+    add_class_objects(items, root, view, &format!("{}\\Credential Providers", AUTHENTICATION), "", "Machine",
+        "Winlogon Notification", "credential-provider", "Sign-in option: ", "The sign-in screen loads this credential provider", label);
+    for (key, name) in [("Credential Provider Filters", "Sign-in filter: "), ("PLAP Providers", "Pre-logon access: ")] {
+        add_class_objects(items, root, view, &format!("{}\\{}", AUTHENTICATION, key), "", "Machine",
+            "Winlogon Notification", "sign-in-class", name, "The sign-in screen loads this class", label);
+    }
+    add_registry_extension_values(items, root, view, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Font Drivers", "Machine",
+        "Known DLL", "font-driver", "Font driver loaded at boot", label, None, false);
+}
+
+/// One subkey per class id. `switch` is the value that makes Windows load it ("" = the key itself).
+fn add_class_objects(items: &mut Vec<StartupItem>, root: RegRoot, view: RegView, parent_path: &str, switch: &str, scope: &str, source: &str,
+                     kind: &str, name_prefix: &str, status: &str, view_label: &str) {
+    let Some(parent) = open_subkey(root, parent_path, view) else { return };
+    for child_name in parent.subkey_names() {
+        let clsid = normalize_com_class_id(&child_name);
+        let path = format!("{}\\{}", parent_path, child_name);
+        let Some(child) = open_subkey(root, &path, view) else { continue };
+        if clsid.is_empty() { continue; }
+        let value = |name: &str| child.value(name).map(|(_, v)| v.display()).unwrap_or_default();
+        if !switch.is_empty() && !child.value_names().iter().any(|n| eq_ci(n, switch)) { continue; }
+        if kind == "credential-provider" && value("Disabled").trim() == "1" { continue; }
+        let mut server = if switch == "DllName" { crate::paths::expand_system_module_path(&value(switch)) } else { resolve_com_server_path(root, view, &path, &clsid) };
+        if server.trim().is_empty() { server = resolve_com_server_path(RegRoot::LocalMachine, view, "SOFTWARE\\", &clsid); }
+        let given = value("");
+        let title = if given.trim().is_empty() || given.starts_with('@') { crate::humans::com_class_name(&clsid) } else { given };
+        let title = if title.trim().is_empty() { clsid.clone() } else { title };
+        let mut item = read_only_extension_item(kind, root, &path, if kind == "credential-provider" { "Disabled" } else { switch }, scope, source,
+            &if server.trim().is_empty() { format!("COM {}", clsid) } else { server }, &format!("{}; CLSID={}", status, clsid), view_label, false);
+        item.name = format!("{}{}", name_prefix, title.trim());
+        items.push(item);
+    }
+}
+
+/// Winsock name-space providers: loaded into every program that looks up a host name, boot services included.
+fn add_winsock_name_providers(items: &mut Vec<StartupItem>) {
+    for (entries, bits) in [("Catalog_Entries64", "64-bit"), ("Catalog_Entries", "32-bit")] {
+        let parent_path = format!(r"SYSTEM\CurrentControlSet\Services\WinSock2\Parameters\NameSpace_Catalog5\{}", entries);
+        let Some(parent) = open_subkey(RegRoot::LocalMachine, &parent_path, RegView::Default) else { continue };
+        for child_name in parent.subkey_names() {
+            let path = format!("{}\\{}", parent_path, child_name);
+            let Some(child) = open_subkey(RegRoot::LocalMachine, &path, RegView::Default) else { continue };
+            let value = |name: &str| child.value(name).map(|(_, v)| v.display()).unwrap_or_default();
+            if value("LibraryPath").trim().is_empty() || value("Enabled").trim() == "0" { continue; }
+            let library = expand_env(&value("LibraryPath"));
+            let title = value("DisplayString");
+            let mut item = read_only_extension_item("winsock-namespace", RegRoot::LocalMachine, &path, "Enabled", "Machine", "Winsock Provider", &library,
+                &format!("Loaded into every {} program that looks up a host name", bits), native_registry_view().label(), true);
+            let leaf = library.rsplit('\\').next().unwrap_or("").to_string();
+            item.name = format!("Name provider: {} ({})", if title.trim().is_empty() || title.starts_with('@') { leaf } else { title }, bits);
+            items.push(item);
+        }
     }
 }
 
@@ -571,6 +649,8 @@ pub fn add_extended_autorun_sources(items: &mut Vec<StartupItem>) {
     add_known_dll_entries(items);
     add_network_provider_entries(items);
     add_winsock_provider_entries(items);
+    add_winsock_name_providers(items);
+    add_sign_in_objects(items);
     add_print_monitor_entries(items);
     collect_logon_extension_points(items);
     add_media_codec_entries(items);
