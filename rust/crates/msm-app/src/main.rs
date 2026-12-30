@@ -145,7 +145,12 @@ fn print_help() {
 ====================================================
 
 SIMPLE COMMANDS:
-  starts                   List EVERY startup registration (all surfaces, no duplicates)
+  starts                   What starts with Windows, with measured RAM, CPU and disk use
+         --windows         The parts of Windows itself instead of your apps
+         --disabled        What is switched off
+         --all             Everything
+         --routes          Also show every registration behind each app
+         --json            Everything, as JSON
   start <t1> [t2 ...]      Add MANY targets to Windows boot permanently, silent/tray
                            when possible. Targets: space-separated, comma-separated
                            (start a,b,c), quote names with spaces: start "My App" Steam
@@ -954,49 +959,22 @@ fn launch_gui(start_in_tray: bool) -> i32 {
     unsafe {
         if let Ok(handle) = CreateMutexW(None, true, PCWSTR(name.as_ptr())) {
             if WaitForSingleObject(handle, 0) != WAIT_OBJECT_0 {
-                show_existing_main_window();
+                if !elevate::has_test_environment() { tray_win::request_open(); }
                 return 0;
             }
             std::mem::forget(handle);
         }
     }
-    if let Err(e) = msm_actions::agent::ensure_agent_registered() {
-        log_crash(&format!("agent registration failed: {}", e));
+    // A test window must not re-point the logon task at itself or change any startup entry.
+    if !elevate::has_test_environment() {
+        if let Err(e) = msm_actions::agent::ensure_agent_registered() {
+            log_crash(&format!("agent registration failed: {}", e));
+        }
+        std::thread::spawn(|| {
+            let _ = msm_actions::reconcile::boot_reconcile_once();
+        });
     }
-    std::thread::spawn(|| {
-        let _ = msm_actions::reconcile::boot_reconcile_once();
-    });
     ui_egui::run(start_in_tray)
-}
-
-fn show_existing_main_window() {
-    use windows::Win32::Foundation::{HWND, LPARAM};
-    use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowTextW, GetWindowThreadProcessId, PostMessageW, SW_RESTORE, ShowWindowAsync};
-    struct Finder { found: Option<HWND>, self_pid: u32 }
-    let mut finder = Finder { found: None, self_pid: std::process::id() };
-    unsafe {
-        unsafe extern "system" fn callback(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {
-            let finder = &mut *(lparam.0 as *mut Finder);
-            let mut pid = 0u32;
-            GetWindowThreadProcessId(hwnd, Some(&mut pid));
-            if pid == 0 || pid == finder.self_pid { return windows::core::BOOL(1); }
-            let mut title = [0u16; 128];
-            let length = GetWindowTextW(hwnd, &mut title);
-            let text = msm_core::paths::wide_to_string(&title[..length as usize]);
-            if text == "Mich Startup Master \u{2014} Startup Control" {
-                finder.found = Some(hwnd);
-                return windows::core::BOOL(0);
-            }
-            windows::core::BOOL(1)
-        }
-        let lparam = LPARAM(&mut finder as *mut _ as isize);
-        let _ = EnumWindows(Some(callback), lparam);
-        if let Some(hwnd) = finder.found {
-            let _ = ShowWindowAsync(hwnd, SW_RESTORE);
-            const OPEN_MAIN_MESSAGE: u32 = 0x8042;
-            let _ = PostMessageW(Some(hwnd), OPEN_MAIN_MESSAGE, windows::Win32::Foundation::WPARAM(0), windows::Win32::Foundation::LPARAM(0));
-        }
-    }
 }
 
 fn log_crash(message: &str) {
@@ -1059,185 +1037,70 @@ fn is_protected(item: &StartupItem) -> bool {
     PROTECTED_NEEDLES.iter().any(|n| hay.contains(n))
 }
 
-/// `starts` - every startup registration, related routes merged into ONE app
-/// entry, sorted by resource use descending (measured RAM first).
+/// `starts` - what starts with Windows, one line per app, with measured resource use. Uses the same
+/// rows and the same figures as the window, biggest memory first.
 fn starts(args: &[String]) -> i32 {
+    use msm_core::usage::{format_bytes, format_percent, format_seconds, Snapshot};
+    let known = ["--windows", "--disabled", "--all", "--routes", "--json"];
+    if let Some(unknown) = args.iter().find(|a| !known.contains(&a.to_lowercase().as_str())) {
+        println!("Unknown option: {}. Use: starts [{}]", unknown, known.join("] ["));
+        return 2;
+    }
+    let has = |flag: &str| args.iter().any(|a| a.eq_ignore_ascii_case(flag));
     let items = msm_core::scan::scan_all();
-    // 1) Canonical dedupe: same registration via 32/64-bit registry views = one route.
-    let mut seen = std::collections::HashSet::new();
-    let mut routes: Vec<&StartupItem> = Vec::new();
-    for item in &items {
-        let canon_loc = item.location.to_lowercase()
-            .replace("\\wow6432node", "").replace(" [registry32]", "").replace(" [registry64]", "");
-        let key = format!("{}|{}|{}|{}", item.source.to_lowercase(), item.name.to_lowercase(), canon_loc, item.command.to_lowercase());
-        if seen.insert(key) { routes.push(item); }
-    }
-    let route_count = routes.len();
+    let snapshot = Snapshot::take();
+    let mut rows = msm_ui::view::build_app_rows_with_hidden(&items, msm_ui::view::SortMode::Name);
+    let usage = msm_ui::view::measure_rows(&rows, &snapshot, None);
+    msm_ui::view::sort_by_usage(&mut rows, &usage);
 
-    // 2) One process snapshot for measured RAM/CPU.
-    let procs = msm_core::runtime::snapshot_resources();
-    let mut by_path: std::collections::HashMap<String, (u64, f64, usize)> = std::collections::HashMap::new();
-    for p in &procs {
-        if p.executable_path.is_empty() { continue; }
-        let e = by_path.entry(p.executable_path.to_lowercase()).or_insert((0, 0.0, 0));
-        e.0 += p.working_set_bytes; e.1 += p.cpu_seconds; e.2 += 1;
-    }
-
-    const GENERIC_HOSTS: [&str; 20] = ["svchost.exe", "conhost.exe", "rundll32.exe", "dllhost.exe",
-        "taskhost.exe", "taskhostw.exe", "powershell.exe", "pwsh.exe", "cmd.exe", "wscript.exe",
-        "cscript.exe", "regsvr32.exe", "node.exe", "python.exe", "pythonw.exe", "java.exe", "javaw.exe", "explorer.exe", "msedgewebview2.exe", "dotnet.exe"];
-    let target_of = |item: &StartupItem| -> String {
-        if let Some((t, _)) = msm_core::humans::try_split_command(&item.command) {
-            let t = msm_core::util::expand_env(t.trim().trim_matches('"'));
-            if t.to_lowercase().ends_with(".exe") { return t; }
-        }
-        for t in &item.application_targets {
-            if t.to_lowercase().ends_with(".exe") { return t.clone(); }
-        }
-        String::new()
-    };
-    let file_name = |p: &str| p.rsplit('\\').next().unwrap_or("").to_lowercase();
-
-    // 3) Merge related routes into one app entry.
-    struct App<'a> {
-        key: String,
-        name: String,
-        routes: Vec<&'a StartupItem>,
-        targets: Vec<String>,
-        ram: u64,
-        cpu: f64,
-        proc_count: usize,
-        measured: bool,
-        any_enabled: bool,
-        all_enabled: bool,
-    }
-    let mut apps: Vec<App> = Vec::new();
-    let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    for item in routes {
-        let target = target_of(item);
-        let generic = GENERIC_HOSTS.contains(&file_name(&target).as_str());
-        let identity = item.application_identity.trim().to_lowercase();
-        let key = if identity.starts_with("installed-product:") || identity.starts_with("package:") {
-            identity.clone()
-        } else if !target.is_empty() && !generic {
-            format!("exe:{}", target.to_lowercase())
-        } else if !target.is_empty() {
-            // Shared host (svchost & co): the app is the service/task, not the host.
-            format!("host:{}|{}", target.to_lowercase(), item.human_name().trim().to_lowercase())
-        } else {
-            format!("name:{}|{}", item.human_name().trim().to_lowercase(), item.application_root.trim().to_lowercase())
-        };
-        let idx = *index.entry(key.clone()).or_insert_with(|| {
-            apps.push(App { key: key.clone(), name: item.human_name().to_string(), routes: Vec::new(),
-                targets: Vec::new(), ram: 0, cpu: 0.0, proc_count: 0, measured: false,
-                any_enabled: false, all_enabled: true });
-            apps.len() - 1
-        });
-        let app = &mut apps[idx];
-        // Prefer the most human (longest non-generic) display name.
-        let hn = item.human_name();
-        if hn.len() > app.name.len() && !GENERIC_HOSTS.contains(&file_name(hn).as_str()) {
-            app.name = hn.to_string();
-        }
-        if !target.is_empty() && !app.targets.iter().any(|t| t.eq_ignore_ascii_case(&target)) {
-            app.targets.push(target);
-        }
-        for t in &item.application_targets {
-            if t.to_lowercase().ends_with(".exe") && !app.targets.iter().any(|x| x.eq_ignore_ascii_case(t)) {
-                app.targets.push(t.clone());
-            }
-        }
-        app.any_enabled |= item.enabled;
-        app.all_enabled &= item.enabled;
-        app.routes.push(item);
-    }
-
-    // 4) Resources: measured from running processes, else estimated from exe size.
-    for app in &mut apps {
-        let mut ram = 0u64; let mut cpu = 0.0f64; let mut count = 0usize;
-        for t in &app.targets {
-            if GENERIC_HOSTS.contains(&file_name(t).as_str()) { continue; }
-            if let Some((r, c, n)) = by_path.get(&t.to_lowercase()) {
-                ram += r; cpu += c; count += n;
-            }
-        }
-        if count > 0 {
-            app.ram = ram; app.cpu = cpu; app.proc_count = count; app.measured = true;
-        } else {
-            // Estimate: largest target exe on disk (labelled est, never mixed silently).
-            let mut est = 0u64;
-            for t in &app.targets {
-                if let Ok(m) = std::fs::metadata(t) { est = est.max(m.len()); }
-            }
-            app.ram = est;
-        }
-        app.routes.sort_by(|a, b| a.source.to_lowercase().cmp(&b.source.to_lowercase())
-            .then_with(|| a.location.to_lowercase().cmp(&b.location.to_lowercase())));
-    }
-
-    // 5) Sort: enabled first by RAM desc then CPU desc; disabled after, same order.
-    apps.sort_by(|a, b| b.any_enabled.cmp(&a.any_enabled)
-        .then_with(|| b.ram.cmp(&a.ram))
-        .then_with(|| b.cpu.partial_cmp(&a.cpu).unwrap_or(std::cmp::Ordering::Equal))
-        .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
-
-    let enabled_apps = apps.iter().filter(|a| a.any_enabled).count();
-    let fmt_ram = |bytes: u64| -> String {
-        if bytes >= 1_073_741_824 { format!("{:.2} GB", bytes as f64 / 1_073_741_824.0) }
-        else if bytes >= 1_048_576 { format!("{:.0} MB", bytes as f64 / 1_048_576.0) }
-        else if bytes >= 1024 { format!("{:.0} KB", bytes as f64 / 1024.0) }
-        else { format!("{} B", bytes) }
-    };
-
-    if args.iter().any(|a| a == "--json") {
+    if has("--json") {
         let esc = msm_core::json::esc;
-        let mut out = String::from("[");
-        for (i, app) in apps.iter().enumerate() {
-            if i > 0 { out.push(','); }
-            let routes_json: Vec<String> = app.routes.iter().map(|r| format!(
-                "{{\"source\":\"{}\",\"scope\":\"{}\",\"location\":\"{}\",\"enabled\":{},\"command\":\"{}\"}}",
-                esc(&r.source), esc(&r.scope), esc(&r.location), r.enabled, esc(&r.command))).collect();
-            out.push_str(&format!(
-                "{{\"rank\":{},\"name\":\"{}\",\"key\":\"{}\",\"enabled\":{},\"allEnabled\":{},\"ramBytes\":{},\"ramMeasured\":{},\"cpuSeconds\":{:.1},\"processCount\":{},\"routeCount\":{},\"routes\":[{}]}}",
-                i + 1, esc(&app.name), esc(&app.key), app.any_enabled, app.all_enabled,
-                app.ram, app.measured, app.cpu, app.proc_count, app.routes.len(), routes_json.join(",")));
-        }
-        out.push(']');
-        println!("{}", out);
+        let rows_json: Vec<String> = rows.iter().enumerate().map(|(i, row)| {
+            let u = &usage[&row.key];
+            let routes: Vec<String> = row.routes.iter().map(|r| format!(
+                "{{\"id\":\"{}\",\"source\":\"{}\",\"scope\":\"{}\",\"location\":\"{}\",\"enabled\":{},\"canDisable\":{},\"command\":\"{}\"}}",
+                esc(&r.id), esc(&r.source), esc(&r.scope), esc(&r.location), r.enabled, r.can_disable, esc(&r.command))).collect();
+            format!("{{\"rank\":{},\"name\":\"{}\",\"key\":\"{}\",\"windowsComponent\":{},\"hiddenInWindow\":{},\"enabled\":{},\"allEnabled\":{},\"running\":{},\"ramBytes\":{},\"cpuSeconds\":{:.1},\"cpuAveragePercent\":{:.3},\"readBytes\":{},\"writeBytes\":{},\"processIds\":{:?},\"sharedProcess\":{},\"routeCount\":{},\"routes\":[{}]}}",
+                i + 1, esc(&row.display_name), esc(&row.key), row.is_windows_component(), row.is_hidden(), row.any_enabled(), row.all_enabled(), u.running(),
+                u.private_bytes, u.cpu_seconds, u.cpu_average, u.read_bytes, u.write_bytes, u.pids, u.shared, row.routes.len(), routes.join(","))
+        }).collect();
+        println!("[{}]", rows_json.join(","));
         return 0;
     }
 
-    println!("STARTUP APPS total={} enabled={} disabled={} routes={} (related routes merged into one app, no duplicates)",
-        apps.len(), enabled_apps, apps.len() - enabled_apps, route_count);
-    println!("Sorted by resource use, most first. RAM = measured working set of running processes; (est) = exe size, app not running.");
-    let mut section_enabled: Option<bool> = None;
-    let mut rank = 0usize;
-    for app in &apps {
-        if section_enabled != Some(app.any_enabled) {
-            section_enabled = Some(app.any_enabled);
-            println!("\n== {} ==", if app.any_enabled { "ENABLED (runs at boot/sign-in)" } else { "DISABLED" });
-            rank = 0;
-        }
-        rank += 1;
-        let state = if app.all_enabled { "ON " } else if app.any_enabled { "MIX" } else { "OFF" };
-        let ram = if app.measured {
-            format!("RAM {} ({} proc)", fmt_ram(app.ram), app.proc_count)
+    let total = |windows: bool| {
+        let group: Vec<_> = rows.iter().filter(|r| r.any_enabled() && r.is_windows_component() == windows).collect();
+        (group.len(), snapshot.usage(group.iter().flat_map(|r| r.starting_routes()), None))
+    };
+    let ((own_count, own), (windows_count, windows)) = (total(false), total(true));
+    println!("YOUR APPS: {} start with Windows and use {} RAM, {} CPU on average", own_count, format_bytes(own.private_bytes), format_percent(own.cpu_average));
+    println!("WINDOWS PARTS AND ADD-ONS: {} load with Windows and use {} RAM, {} CPU on average", windows_count, format_bytes(windows.private_bytes), format_percent(windows.cpu_average));
+    println!("Measured from the running processes. \"-\" means it is not running now.");
+
+    let shown: Vec<_> = rows.iter().filter(|row| has("--all")
+        || (row.any_enabled() != has("--disabled") && row.is_windows_component() == has("--windows"))).collect();
+    println!("\n{:>4}  {:<5} {:>8} {:>7} {:>9} {:>9} {:>5}  {}", "#", "STATE", "RAM", "CPU avg", "CPU time", "DISK I/O", "PROCS", "APP  |  STARTS BY  |  COMMAND");
+    for (index, row) in shown.iter().enumerate() {
+        let u = &usage[&row.key];
+        let state = if row.all_enabled() { "on" } else if row.any_enabled() { "mixed" } else { "off" };
+        let figures = if u.running() {
+            format!("{:>8} {:>7} {:>9} {:>9} {:>5}", format_bytes(u.private_bytes), format_percent(u.cpu_average), format_seconds(u.cpu_seconds),
+                format_bytes(u.read_bytes + u.write_bytes), format!("{}{}", u.pids.len(), if u.shared { "*" } else { "" }))
         } else {
-            format!("RAM {} (est)", fmt_ram(app.ram))
+            format!("{:>8} {:>7} {:>9} {:>9} {:>5}", "-", "-", "-", "-", "-")
         };
-        let cpu = if app.measured && app.cpu >= 1.0 { format!(" CPU {:.0}s", app.cpu) } else { String::new() };
-        let main_cmd = app.routes.first().map(|r| r.command.as_str()).unwrap_or("");
-        println!("{:>4}. [{}] {} | {} |{} routes={} | cmd={}",
-            rank, state, app.name, ram, cpu, app.routes.len(), main_cmd);
-        for r in &app.routes {
-            let schedule = if r.schedule.trim().is_empty() {
-                r.status.split('\t').next().unwrap_or("").trim()
-            } else { r.schedule.trim() };
-            let schedule_short: String = schedule.chars().take(70).collect();
-            println!("       - [{}] {} | scope={} | {} | at={}",
-                if r.enabled { "ON " } else { "OFF" }, r.source, r.scope, schedule_short, r.location);
+        let mut sources: Vec<&str> = row.routes.iter().filter(|r| r.enabled || !row.any_enabled()).map(|r| r.source.as_str()).collect();
+        sources.sort_unstable();
+        sources.dedup();
+        println!("{:>4}  {:<5} {}  {}  |  {}  |  {}", index + 1, state, figures, if row.is_hidden() { format!("{} [hidden in the window]", row.display_name) } else { row.display_name.clone() }, sources.join(" + "),
+            msm_ui::view::readable_command(&row.primary_item().command));
+        if has("--routes") {
+            for r in &row.routes {
+                println!("{:>11}[{}] {} | {} | {}", "", if r.enabled { "on " } else { "off" }, r.source, r.schedule.trim(), r.location);
+            }
         }
     }
+    if shown.iter().any(|row| usage[&row.key].shared) { println!("\n* the process also hosts other Windows services"); }
     0
 }
 

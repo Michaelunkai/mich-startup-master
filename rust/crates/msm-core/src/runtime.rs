@@ -44,7 +44,7 @@ struct UnicodeString {
     buffer: *mut u16,
 }
 
-fn device_map() -> Vec<(String, String)> {
+pub(crate) fn device_map() -> Vec<(String, String)> {
     static CACHE: once_cell::sync::Lazy<std::sync::Mutex<Option<(u128, Vec<(String, String)>)>>> =
         once_cell::sync::Lazy::new(|| std::sync::Mutex::new(None));
     let mut guard = CACHE.lock().unwrap();
@@ -186,7 +186,7 @@ pub fn parent_snapshot() -> Vec<NativeProcessInfo> {
     }
 }
 
-fn read_process(pid: u32, map: &[(String, String)]) -> NativeProcessInfo {
+pub(crate) fn read_process(pid: u32, map: &[(String, String)]) -> NativeProcessInfo {
     let mut row = NativeProcessInfo { process_id: pid, ..Default::default() };
     unsafe {
         let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return row };

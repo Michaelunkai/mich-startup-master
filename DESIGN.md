@@ -77,7 +77,7 @@ registry/folder/task location, command, per-route mini toggle).
   (schtasks, PowerShell, cmd) always run with CREATE_NO_WINDOW.
 - Hovering a row reveals the full truth: every route, its exact location,
   and its command.
-- Column headers sort (Startup item / Status / Schedule / Source / Impact);
+- Column headers sort (Startup item / Status / Schedule / Source / Uses now);
   the default **Smart** order is enabled-first, most-recently-changed first.
 - Copy all / Ctrl+C copies the full 35-column TSV of every entry.
 - Paste & add / Ctrl+V turns a copied program path into a startup entry

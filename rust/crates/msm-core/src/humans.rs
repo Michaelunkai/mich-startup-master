@@ -112,6 +112,29 @@ pub fn is_generic_application_launcher(value: &str) -> bool {
     RE.is_match(file) || is_script_path(value)
 }
 
+/// Hosts that run someone else's code: the script or service is the application, never the host.
+pub fn is_shared_host(path: &str) -> bool {
+    static RE: Lazy<Regex> = Lazy::new(|| Regex::new(
+        r"(?i)^(svchost|wscript|cscript|powershell|pwsh|cmd|conhost|openconsole|rundll32|regsvr32|mshta|dllhost|taskhostw|msiexec|pythonw?[\d.]*|pyw?|uvw?|node|bun|deno|javaw?|dotnet|autohotkey\w*|bash|wsl|msedgewebview2)(\.exe)?$").unwrap());
+    RE.is_match(value_file_name(path))
+}
+
+fn value_file_name(path: &str) -> &str {
+    path.trim().trim_matches('"').rsplit(['\\', '/']).next().unwrap_or("")
+}
+
+/// Script files named with a full path in a command line, lower case.
+pub fn command_scripts(command: &str) -> Vec<String> {
+    static SCRIPT: Lazy<Regex> = Lazy::new(|| Regex::new(
+        r#"(?i)[a-z]:\\[^"'<>|*?]+?\.(?:ps1|pyw|py|vbs|js|mjs|cjs|bat|cmd|ahk|jar)\b"#).unwrap());
+    let mut result: Vec<String> = Vec::new();
+    for script in SCRIPT.find_iter(&expand_env(command).replace('/', "\\")) {
+        let script = script.as_str().to_lowercase();
+        if !result.contains(&script) { result.push(script); }
+    }
+    result
+}
+
 /// C# `IsGenericHostExecutable`.
 pub fn is_generic_host_executable(value: &str) -> bool {
     static RE: Lazy<Regex> = Lazy::new(|| Regex::new(
@@ -616,6 +639,10 @@ pub fn read_installed_product_name_prefixes(diagnostics: Option<&mut Vec<Startup
                 if display_name.trim().is_empty() {
                     continue;
                 }
+                // A web app registers the browser's folder, which it does not own.
+                if child.value("UninstallString").map(|(_, v)| v.display()).unwrap_or_default().contains("--uninstall-app-id") {
+                    continue;
+                }
                 let install_location = expand_env(&child.value("InstallLocation").map(|(_, v)| v.display()).unwrap_or_default())
                     .trim().trim_matches('"').trim_end_matches('\\').to_string();
                 let mut display_icon = expand_env(&child.value("DisplayIcon").map(|(_, v)| v.display()).unwrap_or_default());
@@ -678,8 +705,16 @@ fn is_specific_installed_product_root(value: &str) -> bool {
         std::env::var("USERPROFILE").unwrap_or_default(),
         crate::paths::local_app_data(),
         std::env::var("APPDATA").unwrap_or_default(),
-        crate::paths::windows_dir(),
+        std::env::var("ProgramData").unwrap_or_default(),
+        std::env::var("CommonProgramFiles").unwrap_or_default(),
+        std::env::var("CommonProgramFiles(x86)").unwrap_or_default(),
+        format!("{}\\Programs", crate::paths::local_app_data().trim_end_matches('\\')),
     ];
+    // Some installers register a Windows folder as their own; nothing inside Windows belongs to a product.
+    let windows = crate::paths::normalize_observed_path(&crate::paths::windows_dir()).to_lowercase();
+    if !windows.is_empty() && (full.to_lowercase() == windows || full.to_lowercase().starts_with(&format!("{}\\", windows))) {
+        return false;
+    }
     let broad_roots: Vec<String> = broad_roots.iter().map(|r| crate::paths::normalize_observed_path(r)).filter(|r| !r.is_empty()).collect();
     !broad_roots.iter().any(|r| r.eq_ignore_ascii_case(&full))
 }
@@ -1302,4 +1337,18 @@ pub fn resolve_target_path(target: &str) -> String {
         }
     }
     best.map(|(_, path)| path).unwrap_or_else(|| target.to_string())
+}
+
+#[cfg(test)]
+mod ownership_tests {
+    use super::is_specific_installed_product_root;
+
+    #[test]
+    fn no_product_owns_a_shared_folder() {
+        let windows = crate::paths::windows_dir();
+        for folder in [windows.clone(), format!("{windows}\\system32"), format!("{windows}\\SysWOW64"), std::env::var("ProgramFiles").unwrap(), std::env::var("ProgramData").unwrap()] {
+            assert!(!is_specific_installed_product_root(&folder), "{folder}");
+        }
+        assert!(is_specific_installed_product_root(r"C:\Program Files\Some App"));
+    }
 }

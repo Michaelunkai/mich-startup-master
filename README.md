@@ -15,6 +15,18 @@ It keeps two questions apart that startup tools usually blur:
 
 The app stays in the system tray. A logon task (`\MichStartupMaster\MichStartupMasterApp`) starts it at sign-in.
 
+## What changed in 3.3.0
+
+- Real resource use for every entry, in the window and in `starts`: private memory (the figure Task Manager shows), CPU, and disk I/O, taken from the running processes. The old "impact" label and the memory estimate based on file size are gone. An entry that is not running shows no figures.
+- `starts` now answers "what starts with Windows": your apps first, biggest first, with totals. `--windows`, `--disabled`, `--all`, `--routes` and `--json` show the rest. Entries hidden in the window are included and marked.
+- The window opens on **Your apps**. **All** now really lists everything, core Windows services and drivers included.
+- Fixed unrelated entries sharing one row, where one click would have switched all of them: a product that registers a Windows folder no longer owns the programs in it, and scripts that share a host such as `wscript`, `powershell` or `node` stay separate.
+- Fixed hiding one script also hiding every other entry that runs through the same host.
+- The tray icon appears even when the taskbar is not ready at sign-in, and returns after Explorer restarts.
+- The app is light in the background: while the window is hidden it scans only after a change, at most every 5 minutes, instead of every 15 seconds. Opening the window refreshes the list at once.
+- Starting in the tray never shows the window, not even for a moment. Opening it again from a shortcut or the tray menu is immediate, and **Quit** works while the window is hidden.
+- The window keeps its dark design when Windows uses the light theme.
+
 ## What changed in 3.2.3
 
 - Fixed the app and every wrapped startup (`--shell-open`, `--tray-run`) failing at sign-in with `0x800702E4` when UAC is on. The exe demanded administrator rights, and Task Scheduler refuses to start such an exe from a normal logon task. It now starts with the caller's rights.
@@ -51,7 +63,7 @@ Boot-critical and externally managed routes are shown read-only, with the reason
 
 | Command | Purpose |
 |---|---|
-| `starts` | List every startup registration, merged by app |
+| `starts` | What starts with Windows, with measured memory, CPU and disk use. Options: `--windows`, `--disabled`, `--all`, `--routes`, `--json` |
 | `start <path\|name> [...]` | Add one or more apps to Windows startup, quiet when possible |
 | `rm <name\|path\|id> [...]` | Remove one or more apps from startup, with a restorable backup |
 | `--list` | JSON inventory |

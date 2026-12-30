@@ -19,6 +19,28 @@ const MENU_QUIT: usize = 3103;
 struct Wide(Vec<u16>);
 fn w(text: &str) -> Wide { Wide(msm_core::paths::to_wide(text)) }
 
+static TASKBAR_CREATED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+const WM_APP_READD: u32 = WM_APP_TRAY + 1;
+const RETRY_TIMER: usize = 1;
+
+/// Asks the running instance to open its window. False when no instance answers.
+pub fn request_open() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, FindWindowW, GetWindowThreadProcessId, PostMessageW, WM_COMMAND};
+    // The other instance may still be starting.
+    for _ in 0..50 {
+        unsafe {
+            if let Ok(hwnd) = FindWindowW(windows::core::w!("MichStartupMasterTrayWnd"), None) {
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                let _ = AllowSetForegroundWindow(pid);
+                return PostMessageW(Some(hwnd), WM_COMMAND, windows::Win32::Foundation::WPARAM(MENU_OPEN), Default::default()).is_ok();
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    false
+}
+
 /// Start the tray thread. Returns the event receiver the app polls each frame.
 pub fn spawn(ctx: Context) -> Receiver<TrayEvent> {
     let (tx, rx) = std::sync::mpsc::channel::<TrayEvent>();
@@ -64,8 +86,13 @@ unsafe fn tray_loop(events: Sender<TrayEvent>, ctx: Context) {
     };
     let tip_len = tip.0.len().min(128);
     data.szTip[..tip_len].copy_from_slice(&tip.0[..tip_len]);
-    let added = Shell_NotifyIconW(NIM_ADD, &mut data).as_bool();
-    if !added { return; }
+    // At sign-in the taskbar may not exist yet, and Explorer drops every icon when it restarts. Keep
+    // trying until the icon is in place, and add it again when Explorer announces a new taskbar.
+    let created = RegisterWindowMessageW(windows::core::w!("TaskbarCreated"));
+    TASKBAR_CREATED.store(created, std::sync::atomic::Ordering::SeqCst);
+    // An elevated window does not receive messages from Explorer unless it allows them.
+    let _ = ChangeWindowMessageFilterEx(hwnd, created, MSGFLT_ALLOW, None);
+    if !Shell_NotifyIconW(NIM_ADD, &mut data).as_bool() { SetTimer(Some(hwnd), RETRY_TIMER, 2000, None); }
 
     let mut message = MSG::default();
     loop {
@@ -73,10 +100,14 @@ unsafe fn tray_loop(events: Sender<TrayEvent>, ctx: Context) {
         if result.0 <= 0 { break; }
         let _ = TranslateMessage(&message);
         DispatchMessageW(&message);
-        if message.message == WM_APP_TRAY {
+        if message.message == WM_TIMER || message.message == WM_APP_READD {
+            let added = Shell_NotifyIconW(NIM_ADD, &mut data).as_bool();
+            if added { let _ = KillTimer(Some(hwnd), RETRY_TIMER); } else { SetTimer(Some(hwnd), RETRY_TIMER, 2000, None); }
+        } else if message.message == WM_APP_TRAY {
             match (message.lParam.0 as u32) & 0xFFFF {
                 0x0203 => { // double-click: open
                     let _ = events.send(TrayEvent::Open);
+                    crate::ui_egui::show_main_window_win32();
                     ctx.request_repaint();
                 }
                 0x0205 => { // right-click: menu
@@ -95,7 +126,7 @@ unsafe fn tray_loop(events: Sender<TrayEvent>, ctx: Context) {
             }
         } else if message.message == WM_COMMAND {
             match (message.wParam.0 & 0xFFFF) as usize {
-                MENU_OPEN => { let _ = events.send(TrayEvent::Open); ctx.request_repaint(); }
+                MENU_OPEN => { let _ = events.send(TrayEvent::Open); crate::ui_egui::show_main_window_win32(); ctx.request_repaint(); }
                 MENU_REFRESH => { let _ = events.send(TrayEvent::Refresh); ctx.request_repaint(); }
                 MENU_QUIT => { let _ = events.send(TrayEvent::Quit); ctx.request_repaint(); break; }
                 _ => {}
@@ -104,10 +135,17 @@ unsafe fn tray_loop(events: Sender<TrayEvent>, ctx: Context) {
     }
     let mut remove = NOTIFYICONDATAW { cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32, hWnd: hwnd, uID: 1, ..Default::default() };
     let _ = Shell_NotifyIconW(NIM_DELETE, &mut remove);
+    // The visible window closes by itself; a hidden one never gets the frame that would do it.
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    std::process::exit(0);
 }
 
 unsafe extern "system" fn tray_proc(hwnd: windows::Win32::Foundation::HWND, message: u32, wparam: windows::Win32::Foundation::WPARAM, lparam: windows::Win32::Foundation::LPARAM) -> windows::Win32::Foundation::LRESULT {
-    use windows::Win32::UI::WindowsAndMessaging::{DefWindowProcW, WM_DESTROY, WM_CLOSE, PostQuitMessage};
+    use windows::Win32::UI::WindowsAndMessaging::{DefWindowProcW, WM_DESTROY, WM_CLOSE, PostMessageW, PostQuitMessage};
+    if message != 0 && message == TASKBAR_CREATED.load(std::sync::atomic::Ordering::SeqCst) {
+        let _ = PostMessageW(Some(hwnd), WM_APP_READD, Default::default(), Default::default());
+        return windows::Win32::Foundation::LRESULT(0);
+    }
     match message {
         WM_CLOSE | WM_DESTROY => { PostQuitMessage(0); windows::Win32::Foundation::LRESULT(0) }
         _ => DefWindowProcW(hwnd, message, wparam, lparam),

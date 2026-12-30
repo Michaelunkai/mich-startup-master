@@ -63,7 +63,7 @@ fn consent_is_silent() -> bool {
 
 /// `runas` drops the caller's environment, so an isolated test run (MSM_STATE_ROOT and friends)
 /// must never elevate: the child would work on the live state instead.
-fn has_test_environment() -> bool {
+pub fn has_test_environment() -> bool {
     std::env::vars_os().any(|(name, _)| name.to_string_lossy().to_uppercase().starts_with("MSM_"))
 }
 

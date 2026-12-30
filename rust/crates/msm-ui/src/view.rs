@@ -85,9 +85,19 @@ impl InventoryRow {
         if sources.len() == 1 { sources[0].to_string() } else { format!("{} routes", self.routes.len()) }
     }
 
-    pub fn aggregate_impact_text(&self) -> String {
-        let highest = self.routes.iter().max_by_key(|x| x.boot_impact_ms()).unwrap_or(&self.routes[0]);
-        impact_text(highest)
+    /// The routes whose cost belongs to startup: the enabled ones. An app that is switched off keeps
+    /// all its routes, so its row still shows whether it runs because someone opened it.
+    pub fn starting_routes(&self) -> impl Iterator<Item = &StartupItem> {
+        let any = self.any_enabled();
+        self.routes.iter().filter(move |route| route.enabled || !any)
+    }
+
+    pub fn is_hidden(&self) -> bool {
+        self.routes.iter().all(is_denied)
+    }
+
+    pub fn is_windows_component(&self) -> bool {
+        self.routes.iter().all(is_windows_component)
     }
 
     pub fn entry_text(&self) -> String {
@@ -171,15 +181,6 @@ fn mode_text(item: &StartupItem) -> String {
     }
 }
 
-fn impact_text(item: &StartupItem) -> String {
-    match item.boot_impact_label() {
-        "High" => "High impact".into(),
-        "Medium" => "Medium impact".into(),
-        "Low" => "Low impact".into(),
-        _ => "None".into(),
-    }
-}
-
 fn route_severity(item: &StartupItem) -> u8 {
     match item.risk_level() {
         "Critical" => 4,
@@ -235,6 +236,21 @@ pub fn is_app_route(item: &StartupItem) -> bool {
         | "AppCert DLLs" | "LSA Startup Package" | "Stale Startup Metadata")
 }
 
+/// Part of Windows itself, or an add-on that another program loads on demand, as opposed to an app
+/// that starts by itself.
+pub fn is_windows_component(item: &StartupItem) -> bool {
+    if matches!(item.source.as_str(), "Protocol Handler" | "Context Menu Handler" | "User COM Registration") { return true; }
+    if item.source.starts_with("Scheduled Task") && item.location.to_lowercase().starts_with(r"\microsoft\windows\") { return true; }
+    let command = msm_core::util::expand_env(&readable_command(&item.command)).to_lowercase().replace('/', "\\");
+    if command.contains(r"\microsoft\windows defender\") || command.contains(r"\program files\windows defender\") { return true; }
+    if msm_core::humans::has_concrete_user_application_target(item) { return false; }
+    if !is_app_route(item) && item.source != "Windows Service" { return true; }
+    let windows = format!("{}\\", msm_core::paths::windows_dir().trim_end_matches('\\').to_lowercase());
+    let outside = command.match_indices(":\\").any(|(at, _)| at > 0 && !command[at - 1..].starts_with(&windows));
+    let host = msm_core::humans::try_split_command(&command).is_some_and(|(target, _)| msm_core::humans::is_shared_host(&target));
+    !outside && (command.contains(&windows) || host)
+}
+
 /// C# `CanonicalTargetIdentity`.
 pub fn canonical_target_identity(item: &StartupItem) -> String {
     if item.source == "Startup Approval" {
@@ -257,11 +273,19 @@ pub fn canonical_target_identity(item: &StartupItem) -> String {
         return normalize_target_identity(&target);
     }
     let payloads = msm_core::humans::application_payload_candidates(item);
-    if let Some(first) = payloads.first() {
+    if let Some(first) = payloads.iter().find(|payload| !msm_core::humans::is_shared_host(payload)) {
         return normalize_target_identity(first);
     }
     if let Some((t, _)) = msm_core::humans::try_split_command(&item.command) {
-        if !t.trim().is_empty() {
+        if msm_core::humans::is_shared_host(&t) {
+            // Everything behind one host would share a row, and one click would switch all of it.
+            if matches!(item.source.as_str(), "Windows Service" | "Service (Trigger Start)" | "Service Dependency") {
+                return format!("service:{}", item.location.trim_end_matches('\\').rsplit('\\').next().unwrap_or("").to_lowercase());
+            }
+            if let Some(script) = msm_core::humans::command_scripts(&item.command).into_iter().next() {
+                return normalize_target_identity(&script);
+            }
+        } else if !t.trim().is_empty() {
             return normalize_target_identity(&t);
         }
     }
@@ -282,7 +306,11 @@ pub fn normalize_target_identity(target: &str) -> String {
 
 /// C# `ApplicationGroupIdentity`.
 pub fn application_group_identity(item: &StartupItem) -> String {
-    if !item.application_identity.trim().is_empty() {
+    // The product that owns an interpreter does not own the scripts it runs.
+    let host_only = item.application_identity.strip_prefix("path:").is_some_and(msm_core::humans::is_shared_host)
+        || (item.application_identity.starts_with("installed-product:")
+            && msm_core::humans::try_split_command(&item.command).is_some_and(|(target, _)| msm_core::humans::is_shared_host(&target)));
+    if !item.application_identity.trim().is_empty() && !host_only {
         item.application_identity.clone()
     } else {
         canonical_target_identity(item)
@@ -297,14 +325,26 @@ pub fn build_visible_rows(items: &[StartupItem], filter: &str, query: &str) -> V
 /// `BuildVisibleRows` with an explicit column sort. Purged/hidden apps never
 /// render (deny-list); the Hidden view lists exactly those, ungrouped.
 pub fn build_visible_rows_sorted(items: &[StartupItem], filter: &str, query: &str, sort: SortMode) -> Vec<InventoryRow> {
+    build_rows(items, filter, query, sort, false)
+}
+
+/// Every surface, grouped by application, core Windows services and drivers included. "Apps" leaves those out.
+pub const EVERYTHING: &str = "Everything";
+
+/// Every row, hidden ones included: hiding an entry in the window does not stop it from starting.
+pub fn build_app_rows_with_hidden(items: &[StartupItem], sort: SortMode) -> Vec<InventoryRow> {
+    build_rows(items, EVERYTHING, "", sort, true)
+}
+
+fn build_rows(items: &[StartupItem], filter: &str, query: &str, sort: SortMode, include_hidden: bool) -> Vec<InventoryRow> {
     let filtered = query.trim().to_lowercase();
     let hidden_view = filter == "Hidden";
     let visible: Vec<&StartupItem> = items.iter()
-        .filter(|i| if hidden_view { is_denied(i) || i.id.starts_with("error|") } else { !is_denied(i) })
+        .filter(|i| if hidden_view { is_denied(i) || i.id.starts_with("error|") } else { include_hidden || !is_denied(i) })
         .filter(|i| hidden_view || matches_filter(i, filter))
         .collect();
     let mut rows: Vec<InventoryRow> = Vec::new();
-    if filter == "Apps" && !hidden_view {
+    if (filter == "Apps" || filter == EVERYTHING) && !hidden_view {
         // Stable grouping by application identity.
         let mut groups: Vec<(String, Vec<StartupItem>)> = Vec::new();
         let natives: Vec<(String, String)> = visible.iter()
@@ -384,7 +424,6 @@ pub fn build_visible_rows_sorted(items: &[StartupItem], filter: &str, query: &st
         };
     }
     let first_seen_of = |row: &InventoryRow| row.routes.iter().map(msm_state::first_seen::utc_of).max().unwrap_or(0);
-    let impact_rank = |row: &InventoryRow| row.routes.iter().map(|x| x.boot_impact_ms()).max().unwrap_or(0);
     match sort {
         SortMode::Name => rows.sort_by(|a, b| a.display_name.to_lowercase().cmp(&b.display_name.to_lowercase())
             .then_with(|| a.target_identity.to_lowercase().cmp(&b.target_identity.to_lowercase()))),
@@ -392,8 +431,8 @@ pub fn build_visible_rows_sorted(items: &[StartupItem], filter: &str, query: &st
             .then_with(|| a.display_name.to_lowercase().cmp(&b.display_name.to_lowercase()))),
         SortMode::Schedule => rows.sort_by(|a, b| a.schedule_text().cmp(&b.schedule_text())
             .then_with(|| a.display_name.to_lowercase().cmp(&b.display_name.to_lowercase()))),
-        SortMode::Impact => rows.sort_by(|a, b| impact_rank(b).cmp(&impact_rank(a))
-            .then_with(|| a.display_name.to_lowercase().cmp(&b.display_name.to_lowercase()))),
+        // The caller ranks by measured use (`sort_by_usage`): figures come from a process snapshot, not the inventory.
+        SortMode::Impact => rows.sort_by(|a, b| a.display_name.to_lowercase().cmp(&b.display_name.to_lowercase())),
         SortMode::Status => rows.sort_by(|a, b| (b.effective_enabled() as u8).cmp(&(a.effective_enabled() as u8))
             .then_with(|| a.display_name.to_lowercase().cmp(&b.display_name.to_lowercase()))),
         SortMode::Smart => rows.sort_by(|a, b| {
@@ -405,6 +444,28 @@ pub fn build_visible_rows_sorted(items: &[StartupItem], filter: &str, query: &st
         }),
     }
     rows
+}
+
+/// Biggest measured memory first, then CPU time; entries without a running process last.
+pub fn sort_by_usage(rows: &mut [InventoryRow], usage: &std::collections::HashMap<String, msm_core::usage::Usage>) {
+    let rank = |row: &InventoryRow| usage.get(&row.key).map(|u| (u.private_bytes, (u.cpu_seconds * 10.0) as u64)).unwrap_or_default();
+    rows.sort_by(|a, b| rank(b).cmp(&rank(a)));
+}
+
+/// Measured use of every row, from one snapshot.
+pub fn measure_rows(rows: &[InventoryRow], now: &msm_core::usage::Snapshot, before: Option<&msm_core::usage::Snapshot>)
+    -> std::collections::HashMap<String, msm_core::usage::Usage> {
+    rows.iter().map(|row| (row.key.clone(), now.usage(row.starting_routes(), before))).collect()
+}
+
+pub fn usage_tooltip(usage: &msm_core::usage::Usage) -> String {
+    use msm_core::usage::{format_bytes, format_percent, format_seconds};
+    if !usage.running() { return "Not running now, so it uses nothing.".into(); }
+    let mut text = format!("Measured now: {} memory \u{00B7} {} CPU on average, {} CPU time \u{00B7} disk and other I/O {} read, {} written \u{00B7} {} process{}",
+        format_bytes(usage.private_bytes), format_percent(usage.cpu_average), format_seconds(usage.cpu_seconds),
+        format_bytes(usage.read_bytes), format_bytes(usage.write_bytes), usage.pids.len(), if usage.pids.len() == 1 { "" } else { "es" });
+    if usage.shared { text.push_str(" (shared with other Windows services)"); }
+    text
 }
 
 fn pick_primary(routes: &[StartupItem]) -> usize {
@@ -688,4 +749,47 @@ pub fn authority_tooltip(route: &StartupItem) -> Option<String> {
 pub fn run_guarded_scan<T>(job: impl FnOnce() -> T) -> Result<T, String> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(job))
         .map_err(|_| "Scan failed unexpectedly \u{2014} showing the last known list; it retries on the next refresh.".to_string())
+}
+
+#[cfg(test)]
+mod grouping_tests {
+    use super::*;
+
+    fn item(source: &str, name: &str, command: &str, location: &str) -> StartupItem {
+        StartupItem { source: source.into(), name: name.into(), command: command.into(), location: location.into(), enabled: true, ..Default::default() }
+    }
+
+    #[test]
+    fn entries_behind_one_host_stay_separate() {
+        let items = [
+            item("Scheduled Task", "a", r#"wscript.exe "D:\a\one.vbs""#, r"\a"),
+            item("Scheduled Task", "b", r#"wscript.exe "D:\b\two.vbs""#, r"\b"),
+            item("Scheduled Task", "c", r"%windir%\system32\rundll32.exe acproxy.dll,Run", r"\c"),
+            item("Scheduled Task", "d", r"%windir%\system32\rundll32.exe other.dll,Run", r"\d"),
+            item("Windows Service", "e", r"C:\Windows\system32\svchost.exe -k netsvcs -p", r"HKLM\SYSTEM\CurrentControlSet\Services\One"),
+            item("Windows Service", "f", r"C:\Windows\system32\svchost.exe -k netsvcs -p", r"HKLM\SYSTEM\CurrentControlSet\Services\Two"),
+        ];
+        let mut keys: Vec<String> = items.iter().map(application_group_identity).collect();
+        keys.sort();
+        keys.dedup();
+        assert_eq!(keys.len(), items.len(), "{:?}", keys);
+    }
+
+    #[test]
+    fn a_host_identity_never_groups_different_scripts() {
+        let mut one = item("Scheduled Task", "a", r#""C:\Program Files\nodejs\node.exe" D:\a\one.js"#, r"\a");
+        let mut two = item("Scheduled Task", "b", r#""C:\Program Files\nodejs\node.exe" D:\b\two.js"#, r"\b");
+        one.application_identity = r"path:c:\program files\nodejs\node.exe".into();
+        two.application_identity = one.application_identity.clone();
+        assert_ne!(application_group_identity(&one), application_group_identity(&two));
+    }
+
+    #[test]
+    fn windows_parts_are_told_apart_from_apps() {
+        assert!(is_windows_component(&item("Windows Service", "x", r"C:\Windows\system32\svchost.exe -k netsvcs", r"HKLM\SYSTEM\CurrentControlSet\Services\X")));
+        assert!(is_windows_component(&item("Scheduled Task", "x", r"%windir%\system32\x.exe", r"\Microsoft\Windows\X\Y")));
+        assert!(!is_windows_component(&item("Registry Run", "x", r"C:\Program Files\App\app.exe", "HKCU")));
+        assert!(!is_windows_component(&item("Scheduled Task", "x", r#"C:\Windows\System32\wscript.exe "D:\mine\run.vbs""#, r"\x")));
+        assert!(!is_windows_component(&item("Windows Service", "x", r#""C:\Program Files\App\service.exe""#, r"HKLM\SYSTEM\CurrentControlSet\Services\App")));
+    }
 }

@@ -10,6 +10,7 @@
 use egui::Color32;
 use egui::{Align2, Context, FontFamily, FontId, Id, Pos2, Rect, Sense, Stroke, Vec2};
 use msm_core::model::StartupItem;
+use msm_core::usage::{format_bytes, format_percent, Snapshot, Usage};
 use msm_ui::view::{self, InventoryRow, SortMode};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -92,6 +93,8 @@ fn install_fonts(ctx: &Context) {
     });
     ctx.set_fonts(fonts);
 
+    // Follow this design, not the light or dark setting of Windows.
+    ctx.set_theme(egui::ThemePreference::Dark);
     let mut style = (*ctx.style()).clone();
     style.visuals = egui::Visuals::dark();
     style.visuals.panel_fill = BG;
@@ -125,7 +128,7 @@ fn install_fonts(ctx: &Context) {
         (egui::TextStyle::Monospace, FontId::new(12.5, f_mono())),
     ]
     .into();
-    ctx.set_style(style);
+    ctx.set_style_of(egui::Theme::Dark, style);
 }
 
 // ---------------------------------------------------------------------------
@@ -178,8 +181,52 @@ fn hide_main_window_win32() {
     unsafe { let _ = EnumWindows(Some(callback), LPARAM(std::process::id() as isize)); }
 }
 
-/// True when this process owns a visible top-level window with the main title. Used to wake the UI when
-/// something other than the tray menu showed the window (a second launch calls ShowWindowAsync directly).
+/// Keeps the main window off the screen and the taskbar even while Windows counts it as visible.
+/// The window toolkit shows the window once after the first frame, whatever it was told; without this
+/// a tray start flashes, and on a busy PC the window can stay open.
+fn cloak_main_window(cloaked: bool) {
+    use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowTextW, GetWindowThreadProcessId};
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(hwnd: HWND, attribute: u32, value: *const core::ffi::c_void, size: u32) -> i32;
+    }
+    const DWMWA_CLOAK: u32 = 13;
+    unsafe extern "system" fn callback(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let mut title = [0u16; 128];
+        let length = if pid == std::process::id() { GetWindowTextW(hwnd, &mut title) } else { 0 };
+        if length > 0 && msm_core::paths::wide_to_string(&title[..length as usize]).starts_with("Mich Startup Master") {
+            let value = lparam.0 as i32;
+            DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, (&value as *const i32).cast(), 4);
+        }
+        windows::core::BOOL(1)
+    }
+    unsafe { let _ = EnumWindows(Some(callback), LPARAM(cloaked as isize)); }
+}
+
+/// Puts the main window on screen from the tray thread. A hidden window draws no frames, so the UI
+/// cannot notice an "open" request by itself; once the window shows, its next frame handles the event.
+pub fn show_main_window_win32() {
+    use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsIconic, SetForegroundWindow, ShowWindowAsync, SW_RESTORE, SW_SHOW};
+    unsafe extern "system" fn callback(hwnd: HWND, _: LPARAM) -> windows::core::BOOL {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let mut title = [0u16; 128];
+        let length = if pid == std::process::id() { GetWindowTextW(hwnd, &mut title) } else { 0 };
+        if length > 0 && msm_core::paths::wide_to_string(&title[..length as usize]).starts_with("Mich Startup Master") {
+            let _ = ShowWindowAsync(hwnd, if IsIconic(hwnd).as_bool() { SW_RESTORE } else { SW_SHOW });
+            let _ = SetForegroundWindow(hwnd);
+        }
+        windows::core::BOOL(1)
+    }
+    cloak_main_window(false);
+    unsafe { let _ = EnumWindows(Some(callback), LPARAM(0)); }
+}
+
+/// True when this process owns a visible top-level window with the main title.
 fn main_window_visible() -> bool {
     use windows::Win32::Foundation::{HWND, LPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible};
@@ -241,6 +288,9 @@ enum UndoAction {
     Hidden { keys: Vec<String>, label: String },
 }
 
+/// Pause between two resource samples while the window is visible.
+const USAGE_SECONDS: f64 = 3.0;
+
 // ---------------------------------------------------------------------------
 // Dialogs
 // ---------------------------------------------------------------------------
@@ -270,6 +320,12 @@ pub struct MsmApp {
     rows: Vec<InventoryRow>,
     filter: &'static str,
     query: String,
+    /// Only what the user or an installer added; Windows' own parts are one click away.
+    own_apps_only: bool,
+    /// Measured resource use per row key, refreshed while the window is visible.
+    usage: std::collections::HashMap<String, Usage>,
+    snapshot: Option<Arc<Snapshot>>,
+    sampled_at: f64,
     sort: SortMode,
     selected_key: Option<String>,
     expanded: HashSet<String>,
@@ -290,13 +346,10 @@ pub struct MsmApp {
     add_dialog: Option<AddDialog>,
     pending_confirm: Option<(String, String)>,
     confirmed_key: Option<String>,
-    tray_opened: bool,
     /// True while the window sits hidden in the tray: no UI is laid out and no rows are rebuilt, so a
     /// hidden agent does not grow memory with every background scan (box 28).
     window_hidden: bool,
     rows_stale: bool,
-    start_frames: u32,
-    hidden_at: f64,
     edit_dialog: Option<EditDialog>,
     focus_search: bool,
     quitting: bool,
@@ -353,6 +406,8 @@ pub fn run(start_in_tray: bool) -> i32 {
     // Test hook window (scaled screenshots): mouse passes through, so a stray click can never toggle a real startup entry.
     let options = if ui_scale > 0.0 { eframe::NativeOptions { viewport: options.viewport.with_mouse_passthrough(true), ..options } } else { options };
     match eframe::run_native("MichStartupMaster", options, Box::new(|cc| {
+        if start_in_tray { cloak_main_window(true); }
+        msm_watch::set_idle(start_in_tray);
         install_fonts(&cc.egui_ctx);
         if ui_scale > 0.0 { cc.egui_ctx.set_pixels_per_point(ui_scale); }
         Ok(Box::new(MsmApp::new(&cc.egui_ctx)))
@@ -379,6 +434,10 @@ impl MsmApp {
             items: cached,
             filter: "Apps",
             query: String::new(),
+            own_apps_only: true,
+            usage: Default::default(),
+            snapshot: None,
+            sampled_at: f64::NEG_INFINITY,
             sort: SortMode::Smart,
             selected_key: None,
             expanded: HashSet::new(),
@@ -397,11 +456,8 @@ impl MsmApp {
             add_dialog: None,
             pending_confirm: None,
             confirmed_key: None,
-            tray_opened: false,
             window_hidden: START_IN_TRAY.load(Ordering::SeqCst),
             rows_stale: false,
-            start_frames: 0,
-            hidden_at: -10.0,
             edit_dialog: None,
             focus_search: false,
             quitting: false,
@@ -416,6 +472,9 @@ impl MsmApp {
 
     fn rebuild_rows(&mut self) {
         self.rows = view::build_visible_rows_sorted(&self.items, self.filter, &self.query, self.sort);
+        if self.own_apps_only { self.rows.retain(|row| !row.is_windows_component()); }
+        if let Some(snapshot) = &self.snapshot { self.usage = view::measure_rows(&self.rows, snapshot, None); }
+        if self.sort == SortMode::Impact { view::sort_by_usage(&mut self.rows, &self.usage); }
         let base = self.items.iter().map(|x| msm_state::first_seen::utc_of(x)).filter(|v| *v > 0).min().unwrap_or(0);
         BASELINE_NS.store(base as u64, std::sync::atomic::Ordering::Relaxed);
         if let Some(key) = &self.selected_key {
@@ -431,6 +490,29 @@ impl MsmApp {
             }
         }
         self.hidden_count = msm_state::denied::list().len();
+    }
+
+    /// Samples every process in the background and applies the last finished sample.
+    fn refresh_usage(&mut self, ctx: &Context, now: f64) {
+        static READY: std::sync::Mutex<Option<Snapshot>> = std::sync::Mutex::new(None);
+        static SAMPLING: AtomicBool = AtomicBool::new(false);
+        if let Some(snapshot) = READY.lock().unwrap().take() {
+            let first = self.snapshot.is_none();
+            self.usage = view::measure_rows(&self.rows, &snapshot, self.snapshot.as_deref());
+            self.snapshot = Some(Arc::new(snapshot));
+            if first && self.sort == SortMode::Impact { self.rebuild_rows(); }
+        }
+        if now - self.sampled_at >= USAGE_SECONDS && !SAMPLING.swap(true, Ordering::SeqCst) {
+            self.sampled_at = now;
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let snapshot = Snapshot::take();
+                *READY.lock().unwrap() = Some(snapshot);
+                SAMPLING.store(false, Ordering::SeqCst);
+                wake_ui(&ctx);
+            });
+        }
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(USAGE_SECONDS));
     }
 
     fn kick_scan(&self, ctx: &Context) {
@@ -474,15 +556,6 @@ impl MsmApp {
     }
 
     fn start_change_monitor(&self, ctx: &Context) {
-        // A hidden window gets no timed frames: poll Win32 once a second and wake the UI when the window was shown by a second launch / taskbar.
-        static SHOWN_WATCH: std::sync::Once = std::sync::Once::new();
-        SHOWN_WATCH.call_once(|| {
-            let ctx = ctx.clone();
-            std::thread::Builder::new().name("shown-watch".into()).spawn(move || loop {
-                std::thread::sleep(std::time::Duration::from_secs(1));
-                if HIDDEN_IDLE.load(Ordering::SeqCst) && main_window_visible() { ctx.request_repaint(); }
-            }).ok();
-        });
         static STARTED: std::sync::Once = std::sync::Once::new();
         STARTED.call_once(|| {
             let tx = self.scan_tx.clone();
@@ -791,12 +864,6 @@ impl eframe::App for MsmApp {
             }
         }
         let now = ctx.input(|i| i.time);
-        // Tray start: eframe/winit can show the window on its first presented frame even when it was created
-        // hidden, so keep it hidden for the first frames until the tray (or the user) asks to open it.
-        if START_IN_TRAY.load(Ordering::SeqCst) && !self.tray_opened && now < 5.0 {
-            self.start_frames += 1;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-        }
         // Smallest resources by default: while the window stays hidden in the tray, hand the
         // working set back to Windows every 30 s (and wake up only for that).
         LAST_FRAME_SECS.store((now_nanos() / 1_000_000_000) as u64, Ordering::SeqCst);
@@ -811,14 +878,14 @@ impl eframe::App for MsmApp {
             TrayEvent::Refresh => self.kick_scan(ctx),
             TrayEvent::Quit => {}
         });
-        // Shown by something other than the tray menu (second launch, taskbar): wake up and draw.
-        let start_hold = START_IN_TRAY.load(Ordering::SeqCst) && !self.tray_opened && now < 5.0;
-        let shown_elsewhere = self.window_hidden && !start_hold && now - self.hidden_at > 2.0 && main_window_visible();
-        if tray_open_seen || shown_elsewhere {
-            self.tray_opened = true;
+        if tray_open_seen {
             self.window_hidden = false;
             HIDDEN_IDLE.store(false, Ordering::SeqCst);
+            msm_watch::set_idle(false);
+            cloak_main_window(false);
             if self.rows_stale { self.rebuild_rows(); self.rows_stale = false; }
+            // Changes are only collected while hidden: show the cached list now and refresh it at once.
+            self.kick_scan(ctx);
         }
         if quitting {
             self.quitting = true;
@@ -901,7 +968,7 @@ impl eframe::App for MsmApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             self.window_hidden = true;
-            self.hidden_at = now;
+            msm_watch::set_idle(true);
             hide_main_window_win32();
             if !self.hidden_note_shown {
                 self.set_status("Hidden to the tray \u{2014} the monitor keeps watching. Quit lives on the tray menu.".into(), false);
@@ -912,10 +979,16 @@ impl eframe::App for MsmApp {
         // Hidden in the tray: nothing is drawn, so no layout/galley/tessellation memory piles up per scan.
         if self.window_hidden && !self.quitting {
             HIDDEN_IDLE.store(true, Ordering::SeqCst);
-            // Cheap poll (the frame returns here, nothing is drawn): notices a window shown by a second launch / the taskbar.
-            ctx.request_repaint_after(std::time::Duration::from_secs(2));
+            // Only the tray opens the window: anything else that made it visible is the toolkit's first show.
+            let shown = main_window_visible();
+            if shown {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                hide_main_window_win32();
+            }
+            ctx.request_repaint_after(if shown { std::time::Duration::from_millis(200) } else { std::time::Duration::from_secs(60) });
             return;
         }
+        self.refresh_usage(ctx, now);
         self.toolbar(ctx, now);
         self.sort_header(ctx);
         self.status_bar(ctx, now);
@@ -1013,19 +1086,22 @@ impl MsmApp {
                 ui.add_space(16.0);
                 // Filters.
                 let counts = view::filter_counts(&self.items, self.hidden_count);
-                for (label, tag, count) in [
-                    ("All", "Apps", counts.all),
-                    ("On", "Enabled", counts.on),
-                    ("Off", "Disabled", counts.off),
-                    ("Hidden", "Hidden", counts.hidden),
+                for (label, tag, own, count) in [
+                    ("Your apps", "Apps", true, None),
+                    ("All", view::EVERYTHING, false, Some(counts.all)),
+                    ("On", "Enabled", false, Some(counts.on)),
+                    ("Off", "Disabled", false, Some(counts.off)),
+                    ("Hidden", "Hidden", false, Some(counts.hidden)),
                 ] {
-                    let active = self.filter == tag;
-                    let text = egui::RichText::new(format!("{} {}", label, count))
+                    let active = self.filter == tag && self.own_apps_only == own;
+                    let caption = match count { Some(count) => format!("{} {}", label, count), None if active => format!("{} {}", label, self.rows.len()), None => label.to_string() };
+                    let text = egui::RichText::new(caption)
                         .family(if active { f_semi() } else { f_medium() })
                         .size(12.5)
                         .color(if active { ACCENT } else { TEXT_MUTED });
                     if ui.add(egui::Button::new(text).fill(Color32::TRANSPARENT).stroke(egui::Stroke::NONE)).clicked() {
                         self.filter = tag;
+                        self.own_apps_only = own;
                         self.selected_key = None;
                         self.rebuild_rows();
                         self.set_status(format!("{} view \u{00B7} {} rows", label, self.rows.len()), false);
@@ -1035,7 +1111,7 @@ impl MsmApp {
                 // Search (fixed slot so the toolbar rhythm never jumps).
                 let mut search = egui::TextEdit::singleline(&mut self.query)
                     .hint_text("Search  (Ctrl+F)")
-                    .desired_width(280.0)
+                    .desired_width(190.0)
                     .font(egui::TextStyle::Body);
                 search = search.id(Id::new("msm-search"));
                 let response = ui.add(search);
@@ -1149,7 +1225,7 @@ impl MsmApp {
             let full = ui.available_rect_before_wrap();
             let mut draw = |ui: &mut egui::Ui, label: &str, mode: SortMode, x: f32, right: bool| {
                 let active = sort == mode;
-                let text = if active { format!("{} \u{25BE}", label) } else { label.to_string() };
+                let text = if active { format!("{} \u{2193}", label) } else { label.to_string() };
                 let font = FontId::new(11.5, f_medium());
                 let tw = measure(ui, &text, font.clone());
                 let hit_w = tw + 16.0;
@@ -1169,7 +1245,7 @@ impl MsmApp {
             draw(ui, "Status", SortMode::Status, c.schedule_x - 20.0, true);
             draw(ui, "Schedule", SortMode::Schedule, c.schedule_x, false);
             draw(ui, "Source", SortMode::Source, c.source_x, false);
-            draw(ui, "Impact", SortMode::Impact, c.toggle_x - 26.0, true);
+            draw(ui, "Uses now", SortMode::Impact, c.toggle_x - 26.0, true);
             ui.add_space(18.0);
         });
     }
@@ -1260,9 +1336,11 @@ impl MsmApp {
 
         // Expansion chevron for grouped apps.
         if row.routes.len() > 1 {
-            let chevron = if expanded { "\u{25BE}" } else { "\u{25B8}" };
-            painter.text(Pos2::new(rect.min.x + c.name_x - 22.0, center_y - 7.0), Align2::LEFT_TOP,
-                chevron, FontId::new(12.0, f_medium()), TEXT_MUTED);
+            // Drawn, not typed: the interface font has no arrow glyph. Left of the state dot so they never touch.
+            let (x, y, s) = (rect.min.x + 14.0, center_y, 4.0);
+            let points = if expanded { vec![Pos2::new(x - s, y - s / 2.0), Pos2::new(x + s, y - s / 2.0), Pos2::new(x, y + s)] }
+                else { vec![Pos2::new(x - s / 2.0, y - s), Pos2::new(x + s, y), Pos2::new(x - s / 2.0, y + s)] };
+            painter.add(egui::Shape::convex_polygon(points, TEXT_MUTED, Stroke::NONE));
         }
 
         // Status word — one calm encoding: On / Off / Mixed (+ route count).
@@ -1298,12 +1376,21 @@ impl MsmApp {
         let source_galley = elide(ui, &short_source(&row.source_text()), FontId::new(11.5, f_medium()), TEXT_MUTED, source_zone.width());
         source_clip.galley(source_zone.min, source_galley, TEXT_MUTED);
 
-        // Impact, right-aligned before the toggle (aligned with its header).
-        let impact = row.aggregate_impact_text();
-        let impact_color = match impact.as_str() { "High impact" => DANGER, "Medium impact" => ACCENT, _ => TEXT_MUTED };
-        let iw = measure(ui, &impact, FontId::new(11.5, f_medium()));
-        painter.text(Pos2::new(rect.min.x + c.toggle_x - 26.0 - iw, center_y - 7.0), Align2::LEFT_TOP,
-            &impact, FontId::new(11.5, f_medium()), impact_color);
+        // Measured use, right-aligned before the toggle (aligned with its header): memory, then CPU and I/O.
+        let usage = self.usage.get(&row.key);
+        let right = rect.min.x + c.toggle_x - 26.0;
+        match usage {
+            Some(usage) if usage.running() => {
+                const MB: u64 = 1_048_576;
+                let color = if usage.private_bytes >= 300 * MB { DANGER } else if usage.private_bytes >= 100 * MB { ACCENT } else { TEXT_MAIN };
+                painter.text(Pos2::new(right, center_y - 9.0), Align2::RIGHT_CENTER, format_bytes(usage.private_bytes), FontId::new(13.0, f_semi()), color);
+                painter.text(Pos2::new(right, center_y + 9.0), Align2::RIGHT_CENTER,
+                    format!("{} CPU \u{00B7} {} I/O", format_percent(usage.cpu_now.unwrap_or(usage.cpu_average)), format_bytes(usage.read_bytes + usage.write_bytes)),
+                    FontId::new(10.5, f_medium()), TEXT_MUTED);
+            }
+            Some(_) => { painter.text(Pos2::new(right, center_y), Align2::RIGHT_CENTER, "Not running", FontId::new(11.5, f_medium()), TEXT_MUTED); }
+            None => {}
+        }
 
         // Toggle.
         let track = Rect::from_min_size(Pos2::new(rect.min.x + c.toggle_x, center_y - 10.5), Vec2::new(c.toggle_w, 21.0));
@@ -1357,7 +1444,7 @@ impl MsmApp {
         // Interaction: chevron → expand, switch → toggle, elsewhere → select.
         if response.clicked() {
             if let Some(pos) = response.interact_pointer_pos() {
-                let chevron_zone = Rect::from_min_size(Pos2::new(rect.min.x + c.name_x - 30.0, rect.min.y), Vec2::new(26.0, c.row_h));
+                let chevron_zone = Rect::from_min_max(rect.min, Pos2::new(rect.min.x + c.name_x - 4.0, rect.min.y + c.row_h));
                 let toggle_zone = Rect::from_min_max(Pos2::new(track.min.x - 10.0, rect.min.y), Pos2::new(track.max.x + 10.0, rect.min.y + c.row_h));
                 if row.routes.len() > 1 && chevron_zone.contains(pos) {
                     if self.expanded.contains(&row.key) { self.expanded.remove(&row.key); } else { self.expanded.insert(row.key.clone()); }
@@ -1396,6 +1483,7 @@ impl MsmApp {
                 .show(ctx, |ui| {
                     egui::Frame::popup(ui.style()).show(ui, |ui| {
                         ui.set_max_width(520.0);
+                        if let Some(usage) = self.usage.get(&row.key) { ui.label(egui::RichText::new(view::usage_tooltip(usage)).color(ACCENT)); }
                         ui.label(view::row_tooltip(&row));
                     });
                 });
@@ -1567,6 +1655,11 @@ impl MsmApp {
                         ui.label(egui::RichText::new("error").size(11.5).family(f_mono()).color(DANGER));
                     } else {
                         ui.label(egui::RichText::new("live").size(11.5).family(f_mono()).color(GOOD));
+                    }
+                    if let Some(snapshot) = &self.snapshot {
+                        let total = snapshot.usage(self.rows.iter().filter(|row| row.any_enabled()).flat_map(|row| row.starting_routes()), None);
+                        ui.label(egui::RichText::new(format!("{} RAM in use by the entries shown", format_bytes(total.private_bytes)))
+                            .size(11.5).family(f_mono()).color(ACCENT));
                     }
                     ui.label(egui::RichText::new(view::footer_counts_text(&view::filter_counts(&self.items, self.hidden_count)))
                         .size(11.5).family(f_mono()).color(TEXT_MUTED));

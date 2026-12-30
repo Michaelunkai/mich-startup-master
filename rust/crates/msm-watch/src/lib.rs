@@ -12,6 +12,20 @@ use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 pub const COALESCE_MILLISECONDS: u64 = 1000;
 pub const MINIMUM_FIRE_MILLISECONDS: u64 = 5000;
 pub const BACKSTOP_MILLISECONDS: u64 = 15000;
+/// Nobody is looking: a full scan costs seconds of CPU, so changes are collected and scanned rarely.
+/// Opening the window scans at once.
+pub const IDLE_MINIMUM_FIRE_MILLISECONDS: u64 = 5 * 60 * 1000;
+pub const IDLE_BACKSTOP_MILLISECONDS: u64 = 30 * 60 * 1000;
+
+static IDLE: AtomicBool = AtomicBool::new(false);
+
+/// `true` while the window sits hidden in the tray.
+pub fn set_idle(idle: bool) { IDLE.store(idle, Ordering::SeqCst); }
+
+/// (shortest pause between two scans, longest time without one), in milliseconds.
+fn pace(idle: bool) -> (u64, u64) {
+    if idle { (IDLE_MINIMUM_FIRE_MILLISECONDS, IDLE_BACKSTOP_MILLISECONDS) } else { (MINIMUM_FIRE_MILLISECONDS, BACKSTOP_MILLISECONDS) }
+}
 
 const REG_NOTIFY_LAST_SET: u32 = 0x0000_0004;
 const REG_NOTIFY_NAME: u32 = 0x0000_0008;
@@ -79,9 +93,10 @@ impl StartupChangeMonitor {
                 if stopped.load(Ordering::SeqCst) {
                     return;
                 }
+                let (minimum_fire, backstop) = pace(IDLE.load(Ordering::SeqCst));
                 // Safety net: a lost OS notification can never hide a change for
-                // longer than BACKSTOP_MILLISECONDS; latch the pending marker.
-                if last_check.elapsed().as_millis() as u64 >= BACKSTOP_MILLISECONDS {
+                // longer than the backstop; latch the pending marker.
+                if last_check.elapsed().as_millis() as u64 >= backstop {
                     last_check = std::time::Instant::now();
                     let mut q = poke_state.queued.lock().unwrap();
                     if q.is_none() { *q = Some(std::time::Instant::now() - std::time::Duration::from_millis(COALESCE_MILLISECONDS)); }
@@ -90,7 +105,7 @@ impl StartupChangeMonitor {
                 if let Some(queued_at) = queued {
                     if queued_at.elapsed().as_millis() as u64 >= COALESCE_MILLISECONDS {
                         if let Some(last) = last_fire {
-                            if (last.elapsed().as_millis() as u64) < MINIMUM_FIRE_MILLISECONDS {
+                            if (last.elapsed().as_millis() as u64) < minimum_fire {
                                 continue;
                             }
                         }
@@ -126,7 +141,7 @@ impl StartupChangeMonitor {
             let key = windows::Win32::System::Registry::HKEY(raw_key as *mut _);
             loop {
                 if stopped.load(Ordering::SeqCst) { break }
-                let result = unsafe { WaitForSingleObject(event, 500) };
+                let result = unsafe { WaitForSingleObject(event, 2000) };
                 if result == WAIT_OBJECT_0 {
                     *poke_state.queued.lock().unwrap() = Some(std::time::Instant::now());
                     unsafe { arm(raw_key, event_addr) };
@@ -228,7 +243,7 @@ fn watch_directory(path: &str, recursive: bool, stopped: &AtomicBool, poke_state
                 unsafe { let _ = CloseHandle(directory); let _ = CloseHandle(event); }
                 return;
             }
-            let result = unsafe { WaitForSingleObject(event, 500) };
+            let result = unsafe { WaitForSingleObject(event, 2000) };
             if result == WAIT_OBJECT_0 {
                 *poke_state.queued.lock().unwrap() = Some(std::time::Instant::now());
                 break;
@@ -303,6 +318,13 @@ mod coalesce_tests {
         drop(monitor);
         let _ = std::fs::remove_dir_all(&root);
         assert!(fired, "recursive write did not poke monitor");
+    }
+
+    #[test]
+    fn a_hidden_window_scans_rarely() {
+        assert_eq!(pace(false), (MINIMUM_FIRE_MILLISECONDS, BACKSTOP_MILLISECONDS));
+        let (minimum, backstop) = pace(true);
+        assert!(minimum >= 60_000 && backstop >= minimum);
     }
 
     #[test]
