@@ -5,6 +5,7 @@
 use msm_core::model::StartupItem;
 use msm_core::util::q;
 
+mod elevate;
 mod ui_egui;
 mod tray_win;
 
@@ -18,7 +19,9 @@ fn main() {
         }
     }));
     msm_state::install_scan_hooks();
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(code) = elevate::relaunch_if_needed(&args) { std::process::exit(code); }
+    if let Some(command) = elevate::enter_relay(&args) { args = command; }
     // Task Scheduler COM leaks inside the process: every walk runs in a short-lived child of this exe.
     if !matches!(args.first().map(|a| a.as_str()), Some("--task-walk") | Some("--state-store-worker")) {
         if let Ok(exe) = std::env::current_exe() { msm_core::tasks_com::set_task_walk_helper(exe); }

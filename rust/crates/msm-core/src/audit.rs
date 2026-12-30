@@ -193,7 +193,8 @@ fn audit_tray_coverage_inner() -> Result<String, String> {
             normalize_managed_command(&wrapper_target, &wrapper_args) == normalize_managed_command(&row.target, &row.arguments)
         }).collect();
         let native: Vec<&crate::runtime::NativeProcessInfo> = processes.iter().filter(|p| {
-            !p.command_line.to_lowercase().contains("--tray-run")
+            p.process_id != std::process::id()
+                && !p.command_line.to_lowercase().contains("--tray-run")
                 && !p.command_line.to_lowercase().contains("--type=")
                 && audit_process_matches_candidates(&p.executable_path, &p.command_line, &candidates)
         }).collect();
@@ -325,21 +326,25 @@ pub fn quiet_audit_rows() -> Vec<QuietAuditRow> {
     // The app's own hidden logon agent lives in the tray too: audit it as a tray app so the
     // demand "starts every boot, hidden, from the tray with an icon" is checked, not skipped.
     for item in crate::scan::scan_all().into_iter().filter(|i| i.enabled && i.is_managed && i.source == "Scheduled Task" && i.location.to_lowercase().ends_with("michstartupmasterapp")) {
-        // Only audit it while a separate resident agent is running; the auditing process itself has no tray icon.
-        let me = std::process::id();
-        let agent_running = crate::runtime::snapshot_processes(15000).iter()
-            .any(|p| p.process_id != me && p.command_line.to_lowercase().contains("--agent") && !p.command_line.to_lowercase().contains("--tray-run"));
-        if !agent_running { continue; }
-        if let Ok(exe) = std::env::current_exe() {
-            by_task.insert(item.location.clone(), QuietAuditRow {
-                name: "MichStartupMasterApp".to_string(),
-                location: item.location.clone(),
-                target: exe.to_string_lossy().to_string(),
-                arguments: "--agent".to_string(),
-            });
-        }
+        // Only audit it while the resident agent is running, and audit that process's own exe.
+        let resident = crate::runtime::snapshot_processes(15000).into_iter()
+            .find(|p| is_resident_agent(&p.executable_path, &p.command_line));
+        let Some(resident) = resident else { continue };
+        by_task.insert(item.location.clone(), QuietAuditRow {
+            name: "MichStartupMasterApp".to_string(),
+            location: item.location.clone(),
+            target: resident.executable_path,
+            arguments: "--agent".to_string(),
+        });
     }
     by_task.into_values().collect()
+}
+
+/// The resident agent: this product's exe with `--agent` as a whole argument. Other programs use
+/// look-alike switches such as `--agent-type`.
+fn is_resident_agent(executable_path: &str, command_line: &str) -> bool {
+    executable_path.to_lowercase().ends_with("\\michstartupmaster.exe")
+        && command_line.split_whitespace().any(|argument| argument.eq_ignore_ascii_case("--agent"))
 }
 
 fn resolve_launch_target_or_split(item: &StartupItem) -> (String, String) {
@@ -383,4 +388,16 @@ pub fn snapshot_top_level_windows() -> Vec<WinInfo> {
         let _ = EnumWindows(Some(callback), lparam);
     }
     COLLECTED.lock().unwrap().clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_resident_agent;
+
+    #[test]
+    fn only_the_real_agent_counts_as_resident() {
+        assert!(is_resident_agent(r"F:\x\build\MichStartupMaster.exe", r#""F:\x\build\MichStartupMaster.exe" --agent"#));
+        assert!(!is_resident_agent(r"F:\x\build\MichStartupMaster.exe", r"F:\x\build\MichStartupMaster.exe --audit-boot"));
+        assert!(!is_resident_agent(r"C:\bun\multiagents-orch.exe", "multiagents-orch mcp-server --agent-type claude"));
+    }
 }

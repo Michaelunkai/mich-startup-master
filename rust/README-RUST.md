@@ -1,18 +1,15 @@
-# Mich Startup Master — Rust edition (3.0.0)
+# Mich Startup Master — source
 
-A complete native rewrite of the C#/.NET 10 WinForms app as a single static Rust binary
-(≈3.2 MB, no .NET runtime). Same inventory guarantees, same state stores, same CLI.
+One native Rust executable, seven crates.
 
 ## Build
 
-```text
-set PATH=C:\Users\Admin\.cargo\bin;%PATH%
-cd rust
-cargo build --release --target x86_64-pc-windows-msvc -p msm-app
+```powershell
+..\scripts\build.ps1             # build, test, deploy to ..\build, run the live gates
+..\scripts\build.ps1 -StageOnly  # build and test only
 ```
 
-Binary: `F:\backup\rust\target\x86_64-pc-windows-msvc\release\MichStartupMaster.exe`
-(`CARGO_TARGET_DIR` env redirects the target dir). Requires MSVC Build Tools (installed).
+The build uses `target\` in this folder and removes it after a successful deploy (`-KeepCache` keeps it).
 
 ## Crate map
 
@@ -44,4 +41,4 @@ powershell -NoProfile -File ..\scripts\test.ps1 -TestAppPath <exe>   -> SAFE_TES
 - **Two-level mutation mutex** (`Local\MichStartupMaster.ReleaseDeployment` → `...ManagedStartupStartupMutation`).
 - **Identical CLI receipts** — every suite-asserted line matches the C# output byte-for-byte.
 
-Deploy runbook: `docs/spec-rust/05-quiet-and-deploy.md`; store-format audit: `docs/spec-rust/07-store-compat.md`.
+Behaviour contract: `docs/spec-rust/`.

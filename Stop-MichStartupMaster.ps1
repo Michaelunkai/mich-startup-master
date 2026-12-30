@@ -6,6 +6,9 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+# Stale MSVC LIB entries make Add-Type's C# compile fail (warning as error); the compiler needs none.
+$env:LIB = $null
+
 if (-not ('MichStartupMasterScriptNativeProcess' -as [type])) {
     Add-Type @'
 using System;
@@ -119,7 +122,7 @@ if ($processIdWasSpecified) {
     $requestedIds = @()
 }
 $exactProcesses = @(
-    foreach ($process in @(Get-Process -Name 'MichStartupMaster' -ErrorAction SilentlyContinue)) {
+    foreach ($process in @(Get-Process -Name 'MichStartupMaster*' -ErrorAction SilentlyContinue)) {
         $snapshot = Get-NativeSnapshot -Id ([int]$process.Id)
         if ($null -ne $snapshot -and (Test-ExactPath -Candidate $snapshot.ImagePath -Expected $resolvedExe)) { $snapshot }
     }
@@ -167,8 +170,10 @@ foreach ($processRow in $exactProcesses) {
     }
 }
 
+# TerminateProcess is asynchronous: let the killed processes finish exiting before the remaining check.
+foreach ($processRow in $exactProcesses) { $gone = Get-Process -Id ([int]$processRow.ProcessId) -ErrorAction SilentlyContinue; if ($gone) { [void]$gone.WaitForExit(5000); $gone.Dispose() } }
 $remaining = @(
-    foreach ($process in @(Get-Process -Name 'MichStartupMaster' -ErrorAction SilentlyContinue)) {
+    foreach ($process in @(Get-Process -Name 'MichStartupMaster*' -ErrorAction SilentlyContinue)) {
         $snapshot = Get-NativeSnapshot -Id ([int]$process.Id)
         if ($null -ne $snapshot -and (Test-ExactPath -Candidate $snapshot.ImagePath -Expected $resolvedExe)) { $snapshot }
     }

@@ -1,1 +1,0 @@
-UI_SELF_TEST checks=13 passed=13 rowsRender=true mirrorCollapse=true bulkFailsClosedOnOrphan=true exportEscapes=true
