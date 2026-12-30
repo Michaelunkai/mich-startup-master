@@ -247,7 +247,11 @@ pub fn keep_app_off(items: &[StartupItem], picked: &[StartupItem], name: &str) {
 
 pub fn enable(items: &[StartupItem], picked: &[StartupItem]) -> Outcome {
     disabled_apps::remove(&app_keys(&whole_app(items, picked)));
-    let routes: Vec<StartupItem> = picked.iter().filter(|r| !r.enabled && !view::is_covered_startup_command_mirror(r, picked)).cloned().collect();
+    // On, but still marked to stay off: something else switched it on. Without this the guard would go on fighting it.
+    let guarded = msm_state::protected_disabled::load_rows_cached();
+    let is_guarded = |r: &StartupItem| { let key = msm_state::protected_disabled::key_for_item(r); guarded.iter().any(|row| row.key.eq_ignore_ascii_case(&key)) };
+    let mut routes: Vec<StartupItem> = picked.iter().filter(|r| (!r.enabled || is_guarded(r)) && !view::is_covered_startup_command_mirror(r, picked)).cloned().collect();
+    routes.iter_mut().for_each(|r| r.enabled = false);
     let (done, failures) = msm_actions::set_routes_best_effort(&routes, true);
     Outcome { done, failures, routes, left_on: Vec::new() }
 }

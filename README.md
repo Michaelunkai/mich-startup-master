@@ -15,6 +15,11 @@ It keeps two questions apart that startup tools usually blur:
 
 The app stays in the system tray. A logon task (`\MichStartupMaster\MichStartupMasterApp`) starts it at sign-in.
 
+## What changed in 3.4.1
+
+- Enabling an entry that something else had already switched back on now also ends the guard's "keep off" for it.
+- A task of another program that is gone is no longer recreated by the boot repair, which knew neither its arguments nor its rights.
+
 ## What changed in 3.4.0
 
 - **Switching an app off always works, in one click and without a dialog.** The list shows the result at once (about a quarter of a second instead of several seconds). An entry that is already off or gone counts as done, so a second click no longer ends in "The system cannot find the file specified". A file in use or a program writing at the same moment is retried. A Run value or Startup file that Windows will not let go of is switched off by Windows' own flag instead.

@@ -33,5 +33,19 @@ fn whatever_a_switched_off_app_registers_counts_as_returned_until_the_user_enabl
     apps::undo(&[], true, "Nobody");
     apps::enable(&now, &[now[1].clone()]);
     assert!(names(&now).is_empty());
+
+    // On although it is marked to stay off: Enable lifts the mark and leaves the entry as it is.
+    use msm_core::reg::*;
+    let key = format!(r"Software\MichStartupMasterTest\{}-guarded", std::process::id());
+    create_subkey(RegRoot::CurrentUser, &key, RegView::Default).unwrap().set_value("Tool", RegKind::String, &RegValue::Str("tool.exe -x".into()));
+    let on = StartupItem { id: msm_core::ids::reg_id("User", "HKEY_CURRENT_USER", &key, "Tool", "Registry64"), scope: "User".into(), ..item("Registry Run", "Tool", "tool.exe -x", &key) };
+    msm_state::protected_disabled::protect(&on);
+    let outcome = apps::enable(&[on.clone()], &[on.clone()]);
+    assert_eq!((outcome.done, outcome.failures), (1, vec![]));
+    assert!(msm_state::protected_disabled::load_rows().is_empty());
+    assert!(msm_actions::guard::enforce(msm_actions::guard::Pace::Full).is_empty());
+    let value = open_subkey(RegRoot::CurrentUser, &key, RegView::Default).and_then(|k| k.value("Tool")).map(|(_, v)| v.display());
+    let _ = std::process::Command::new("reg.exe").args(["delete", &format!(r"HKCU\{}", key), "/f"]).output();
+    assert_eq!(value.as_deref(), Some("tool.exe -x"));
     std::fs::remove_dir_all(&root).ok();
 }

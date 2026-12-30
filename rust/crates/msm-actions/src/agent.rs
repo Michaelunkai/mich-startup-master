@@ -412,18 +412,13 @@ fn enforce_row(row: &msm_state::enabled::Row) -> Result<bool, String> {
         }
         let state = msm_core::tasks_com::query_task_state(&task_location);
         if state.is_none() {
-            // The app was uninstalled: its task is gone for good, so is the wish to have it on.
-            if !is_managed && !std::path::Path::new(&expected_exec).is_file() {
+            // Another program's task that is gone belongs to that program. Made up here it would lack its arguments,
+            // triggers and rights.
+            if !is_managed {
                 enabled::remove_by_task(&task_location);
                 return Ok(false);
             }
-            if is_managed {
-                msm_core::managed::register_logon_task_at(&task_location, &expected_exec, &expected_args, true)?;
-            } else {
-                msm_core::managed::run_checked("schtasks.exe", &format!("/Create /F /TN {} /SC ONLOGON /TR {}", q(&task_location),
-                    q(&msm_core::util::win_arg(&expected_exec), )), 30_000)
-                    .map_err(|e| format!("task create failed: {}", e))?;
-            }
+            msm_core::managed::register_logon_task_at(&task_location, &expected_exec, &expected_args, true)?;
             try_run_task(&task_location);
             return Ok(true);
         }
