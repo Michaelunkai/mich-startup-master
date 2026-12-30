@@ -30,8 +30,13 @@ function Stop-Resident {
   if (-not (Get-Process -Name 'MichStartupMaster' -ErrorAction SilentlyContinue)) { return }
   # The resident app runs elevated, so stopping it needs the same token.
   $arguments = '-NoProfile -ExecutionPolicy Bypass -File "{0}" -ExecutablePath "{1}"' -f $StopScript, $LiveExe
-  $stop = Start-Process -FilePath 'powershell.exe' -ArgumentList $arguments -Verb RunAs -WindowStyle Hidden -Wait -PassThru
-  if ($stop.ExitCode -ne 0) { throw "Stop-MichStartupMaster.ps1 failed with exit code $($stop.ExitCode)" }
+  # The app runs short-lived helpers of the same exe; one that starts or ends mid-stop fails that attempt.
+  foreach ($attempt in 1..4) {
+    $stop = Start-Process -FilePath 'powershell.exe' -ArgumentList $arguments -Verb RunAs -WindowStyle Hidden -Wait -PassThru
+    if ($stop.ExitCode -eq 0) { return }
+    Start-Sleep -Seconds 1
+  }
+  throw "Stop-MichStartupMaster.ps1 failed 4 times, last exit code $($stop.ExitCode)"
 }
 
 function Start-Resident {
@@ -123,6 +128,9 @@ catch {
     Write-Step 'Roll back to the previous exe'
     try { Stop-Resident; Copy-Item -LiteralPath $PreviousExe -Destination $LiveExe -Force; Write-Host 'Previous exe restored.' }
     catch { Write-Host "Rollback failed: $($_.Exception.Message). Previous exe: $PreviousExe" -ForegroundColor Red }
+  }
+  if (-not $StageOnly -and -not (Get-Process -Name 'MichStartupMaster' -ErrorAction SilentlyContinue)) {
+    try { Start-Resident; Write-Host 'App restarted.' } catch { Write-Host "App not restarted: $($_.Exception.Message)" -ForegroundColor Red }
   }
   exit 1
 }

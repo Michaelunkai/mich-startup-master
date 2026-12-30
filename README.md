@@ -15,6 +15,10 @@ It keeps two questions apart that startup tools usually blur:
 
 The app stays in the system tray. A logon task (`\MichStartupMaster\MichStartupMasterApp`) starts it at sign-in.
 
+## What changed in 3.3.1
+
+- Command output can be cut short (`starts | head`) without being recorded as a crash.
+
 ## What changed in 3.3.0
 
 - Real resource use for every entry, in the window and in `starts`: private memory (the figure Task Manager shows), CPU, and disk I/O, taken from the running processes. The old "impact" label and the memory estimate based on file size are gone. An entry that is not running shows no figures.

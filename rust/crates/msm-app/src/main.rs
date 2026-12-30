@@ -12,6 +12,8 @@ mod tray_win;
 fn main() {
     // Any panic, on any thread, lands in a log file we can read back.
     std::panic::set_hook(Box::new(|info| {
+        // The reader closed the pipe early (`starts | head`): a normal end of output, not a crash.
+        if info.to_string().contains("failed printing to stdout") { std::process::exit(0); }
         use std::io::Write;
         let path = std::env::temp_dir().join("msm-panic.log");
         if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
